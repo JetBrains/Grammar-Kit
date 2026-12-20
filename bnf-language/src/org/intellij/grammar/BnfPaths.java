@@ -17,6 +17,8 @@ import com.intellij.psi.util.CachedValueProvider;
 import com.intellij.psi.util.CachedValuesManager;
 import com.intellij.psi.util.PsiModificationTracker;
 import com.intellij.util.ArrayUtil;
+import com.intellij.util.containers.ContainerUtil;
+import org.intellij.grammar.KnownAttribute.ListValue;
 import org.intellij.grammar.config.Options;
 import org.intellij.grammar.psi.BnfAttributes;
 import org.intellij.grammar.psi.BnfFile;
@@ -36,10 +38,11 @@ import java.util.Map;
 import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 
 /**
- * Single source of truth for the path BNF attributes ({@code parserOutputPath},
- * {@code psiOutputDir} and the element-type {@code *OutputPath} ones): the set of every path
- * attribute and the BNF-file-parent-relative resolution rules used by every consumer (the
- * build-time {@code BnfGenerationService}, the command-line generator, and the inlay-hints
+ * Single source of truth for the path BNF attributes ({@code inputPath}, {@code psiInputPath},
+ * {@code parserOutputPath}, {@code psiOutputDir} and the element-type {@code *OutputPath} ones):
+ * the set of every path attribute, the FQN-attribute ↔ path-attribute pairings, and the
+ * BNF-file-parent-relative resolution rules used by every consumer (the IDE's
+ * {@code PsiHelperFactory}, the build-time {@code BnfGenerationService}, and the inlay-hints
  * provider).
  *
  * <p>Path values are resolved relative to the BNF file's parent directory. The one exception is
@@ -47,8 +50,11 @@ import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
  * honors it in Kotlin mode only, relative to the content root, as the step of
  * {@code psiOutputDir} when that is unset.
  *
- * <p>The resolution stores all values as a {@link List} of {@link Path}; single-valued
- * attributes carry a one-element list.
+ * <p>The input attributes ({@link KnownAttribute#INPUT_PATH}, {@link KnownAttribute#PSI_INPUT_PATH})
+ * are multi-valued: the grammar may declare one folder or a list of folders
+ * ({@code psiInputPath=["../psi" "../shared"]}), and the lookup scope is their union. Every other
+ * path attribute is single-valued. The resolution stores all values as a {@link List} of
+ * {@link Path}; single-valued attributes carry a one-element list.
  */
 public final class BnfPaths {
   private BnfPaths() {
@@ -63,8 +69,33 @@ public final class BnfPaths {
     KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH,
     KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH);
 
-  /** Every path-valued attribute, in declaration order. */
-  public static final List<KnownAttribute<?>> ALL = List.copyOf(OUTPUTS);
+  /** Multi-valued input-path attributes, in declaration order. */
+  public static final List<KnownAttribute<ListValue>> INPUTS = List.of(
+    KnownAttribute.INPUT_PATH,
+    KnownAttribute.PSI_INPUT_PATH);
+
+  /** Every path-valued attribute (input + output), in declaration order. */
+  public static final List<KnownAttribute<?>> ALL = ContainerUtil.concat(INPUTS, OUTPUTS);
+
+  /**
+   * FQN-attribute → its corresponding {@code *InputPath} sibling. {@code parserUtilClass} has
+   * no specific input override and falls through to the global {@code inputPath}.
+   */
+  public static final Map<KnownAttribute<?>, KnownAttribute<ListValue>> INPUT_FOR = Map.of(
+    KnownAttribute.PSI_IMPL_UTIL_CLASS,  KnownAttribute.PSI_INPUT_PATH,
+    KnownAttribute.MIXIN,                KnownAttribute.PSI_INPUT_PATH,
+    KnownAttribute.EXTENDS,              KnownAttribute.PSI_INPUT_PATH,
+    KnownAttribute.STUB_CLASS,           KnownAttribute.PSI_INPUT_PATH,
+    KnownAttribute.IMPLEMENTS,           KnownAttribute.PSI_INPUT_PATH);
+
+  /** FQN-attribute → its corresponding {@code *OutputPath} sibling. */
+  public static final Map<KnownAttribute<?>, KnownAttribute<String>> OUTPUT_FOR = Map.ofEntries(
+    Map.entry(KnownAttribute.PARSER_CLASS,                         KnownAttribute.PARSER_OUTPUT_PATH),
+    Map.entry(KnownAttribute.ELEMENT_TYPE_HOLDER_CLASS,            KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH),
+    Map.entry(KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_CLASS,     KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH),
+    Map.entry(KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_CLASS, KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH),
+    Map.entry(KnownAttribute.PSI_PACKAGE,                          KnownAttribute.PSI_OUTPUT_DIR),
+    Map.entry(KnownAttribute.PSI_IMPL_PACKAGE,                     KnownAttribute.PSI_OUTPUT_DIR));
 
   private static final Map<String, KnownAttribute<?>> BY_NAME = buildByName();
 
@@ -112,12 +143,25 @@ public final class BnfPaths {
 
   /**
    * Builds a {@link BnfPathsResolution} from a partial map of explicit path values, applying
-   * the same output cascade used for real BNF files (see {@link #applyCascade}). Use
+   * the same input/output cascade used for real BNF files (see {@link #applyCascade}). Use
    * this from build-time/CLI/test entry points that have already resolved paths from non-PSI
    * sources (e.g. command-line flags).
    */
   public static @NotNull BnfPathsResolution resolveExplicit(@NotNull Map<KnownAttribute<?>, List<Path>> explicit) {
     return new BnfPathsResolution(applyCascade(explicit));
+  }
+
+  /**
+   * CLI variant of {@link #resolveExplicit(Map)} that also seeds a default for
+   * {@link KnownAttribute#INPUT_PATH}: when neither the CLI nor the grammar provided one, it
+   * defaults to {@code bnfParent}. Mirrors the default applied by {@link #compute} for IDE
+   * editing contexts so headless runs and IDE views agree on the input scope.
+   */
+  public static @NotNull BnfPathsResolution resolveExplicit(@NotNull Map<KnownAttribute<?>, List<Path>> explicit,
+                                                            @NotNull Path bnfParent) {
+    Map<KnownAttribute<?>, List<Path>> seeded = new HashMap<>(explicit);
+    seeded.putIfAbsent(KnownAttribute.INPUT_PATH, List.of(bnfParent));
+    return new BnfPathsResolution(applyCascade(seeded));
   }
 
   private static @NotNull BnfPathsResolution compute(@NotNull BnfFile bnfFile) {
@@ -149,6 +193,10 @@ public final class BnfPaths {
       Path legacyPsi = resolveLegacyPsiOutputPath(bnfFile, bnfVf);
       if (legacyPsi != null) resolved.put(KnownAttribute.PSI_OUTPUT_DIR, List.of(legacyPsi));
     }
+
+    // inputPath default: when unset, classes referenced in mixin/util attributes are looked up
+    // next to the BNF file. Symmetric to the parserOutputPath inference above.
+    resolved.putIfAbsent(KnownAttribute.INPUT_PATH, List.of(parentPath));
 
     Map<KnownAttribute<?>, List<Path>> effectivePaths = applyCascade(resolved);
     return new BnfPathsResolution(effectivePaths);
@@ -189,11 +237,21 @@ public final class BnfPaths {
    * fallbacks (e.g. a CLI {@code <output-dir>} default for {@code parserOutputPath}) before
    * passing the result to {@link #resolveExplicit}.
    *
-   * <p>Each attribute yields a one-element list.
+   * <p>Single-valued attributes yield a one-element list; the multi-valued {@link #INPUTS} yield
+   * one entry per declared folder, in declaration order, whether the grammar gives a single
+   * string or a list.
    */
   public static @NotNull Map<KnownAttribute<?>, List<Path>> collectExplicitPaths(
     @NotNull BnfFile bnfFile, @NotNull Path bnfParent) {
     Map<KnownAttribute<?>, List<Path>> resolved = new HashMap<>();
+    for (KnownAttribute<ListValue> attr : INPUTS) {
+      List<Path> paths = new ArrayList<>();
+      for (String value : getRootAttribute(bnfFile, attr).asStrings()) {
+        Path p = tryResolve(bnfParent, value);
+        if (p != null && !paths.contains(p)) paths.add(p);
+      }
+      if (!paths.isEmpty()) resolved.put(attr, List.copyOf(paths));
+    }
     for (KnownAttribute<String> attr : OUTPUTS) {
       Path p = tryResolve(bnfParent, getRootAttribute(bnfFile, attr));
       if (p != null) resolved.put(attr, List.of(p));
@@ -212,8 +270,13 @@ public final class BnfPaths {
   }
 
   /**
-   * Bakes the output-path fallback chain into {@code explicit}, so that direct lookups via
-   * {@link BnfPathsResolution#path} see the effective folder of every output.
+   * Bakes both the input- and output-path fallback chains into {@code explicit}, in one pass,
+   * so direct lookups via {@link BnfPathsResolution#path} agree with the on-the-fly cascade
+   * computed by {@link #referencePaths}.
+   *
+   * <p><b>Input cascade.</b> When {@link KnownAttribute#INPUT_PATH global inputPath} is set,
+   * an unset {@code psiInputPath} inherits all its folders. When {@code inputPath} is unset, no
+   * input default is applied.
    *
    * <p><b>Output cascade.</b> Two-level chain rooted at {@code parserOutputPath}:
    * {@code psiOutputDir} → {@code parserOutputPath}; {@code syntaxElementTypeHolderOutputPath}
@@ -223,9 +286,16 @@ public final class BnfPaths {
    * {@code elementTypeConverterFactoryOutputPath}) → effective {@code psiOutputDir} (which
    * itself may be the parser dir if PSI is unset), because they reference PSI classes. When
    * {@code parserOutputPath} is unset, no output default is applied.
+   *
+   * <p>Input and output cascades touch disjoint key sets, so their order does not matter.
    */
   private static @NotNull Map<KnownAttribute<?>, List<Path>> applyCascade(@NotNull Map<KnownAttribute<?>, List<Path>> explicit) {
     Map<KnownAttribute<?>, List<Path>> next = new HashMap<>(explicit);
+
+    List<Path> inputGlobal = next.get(KnownAttribute.INPUT_PATH);
+    if (inputGlobal != null && !inputGlobal.isEmpty()) {
+      next.putIfAbsent(KnownAttribute.PSI_INPUT_PATH, inputGlobal);
+    }
 
     List<Path> parser = next.get(KnownAttribute.PARSER_OUTPUT_PATH);
     if (parser != null && !parser.isEmpty()) {
@@ -237,6 +307,52 @@ public final class BnfPaths {
     }
 
     return Map.copyOf(next);
+  }
+
+  /**
+   * Cascade lookup keyed on a class-reference FQN attribute (e.g. {@code mixin},
+   * {@code parserClass}). Used by {@code PsiHelperFactory} to scope reference resolution for
+   * each FQN attribute to the directory trees it points into. Returns every effective folder:
+   * one or more for an input attribute, one for an output attribute.
+   * <ol>
+   *   <li>Specific {@code *InputPath} sibling per {@link #INPUT_FOR} — if non-empty,
+   *       returned. Otherwise falls through to the global {@code inputPath}.</li>
+   *   <li>Specific {@code *OutputPath} sibling per {@link #OUTPUT_FOR} — resolved via
+   *       {@link BnfPathsResolution#paths}. Output attributes do <i>not</i> fall back to the
+   *       global {@code inputPath}.</li>
+   *   <li>Global {@link KnownAttribute#INPUT_PATH} — if non-empty, returned.</li>
+   *   <li>Otherwise empty.</li>
+   * </ol>
+   */
+  public static @NotNull List<Path> referencePaths(@NotNull BnfPathsResolution resolution,
+                                                   @Nullable KnownAttribute<?> fqnAttribute) {
+    if (fqnAttribute != null) {
+      KnownAttribute<ListValue> input = INPUT_FOR.get(fqnAttribute);
+      if (input != null) {
+        List<Path> p = resolution.paths(input);
+        if (!p.isEmpty()) return p;
+        // fall through to global inputPath
+      }
+      else {
+        KnownAttribute<String> output = OUTPUT_FOR.get(fqnAttribute);
+        if (output != null) {
+          // output attributes do not fall back to the global inputPath default
+          return resolution.paths(output);
+        }
+      }
+    }
+    return resolution.paths(KnownAttribute.INPUT_PATH);
+  }
+
+  /**
+   * Single-path variant of {@link #referencePaths}: the first effective folder, or {@code null}.
+   * A multi-valued input attribute collapses to its first folder; use {@link #referencePaths}
+   * when every folder matters.
+   */
+  public static @Nullable Path referencePath(@NotNull BnfPathsResolution resolution,
+                                             @Nullable KnownAttribute<?> fqnAttribute) {
+    List<Path> list = referencePaths(resolution, fqnAttribute);
+    return list.isEmpty() ? null : list.get(0);
   }
 
   private static @Nullable Path findParserPathInProject(@NotNull BnfFile bnfFile, VirtualFile bnfVf) {

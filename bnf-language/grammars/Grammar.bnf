@@ -13,6 +13,7 @@
   psiPackage="org.intellij.grammar.psi"
   psiImplPackage="org.intellij.grammar.psi.impl"
   psiImplUtilClass="org.intellij.grammar.psi.impl.GrammarPsiImplUtil"
+  inputPath=".."
 
   elementTypeHolderClass="org.intellij.grammar.psi.BnfTypes"
   elementTypePrefix="BNF_"

@@ -43,7 +43,8 @@ final class BnfRuleLineMarkerProvider extends RelatedItemLineMarkerProvider {
     if (StringUtil.isEmpty(parserClass)) return null;
     boolean generateKotlin = BnfAttributes.useSyntaxApi(rule);
     JavaHelper.MethodType methodType = (generateKotlin) ? JavaHelper.MethodType.INSTANCE : JavaHelper.MethodType.STATIC;
-    JavaHelper helper = JavaHelper.getJavaHelper(element);
+    // the parser is generated: look it up in the parser output folder, not in the input path
+    JavaHelper helper = JavaHelper.getJavaHelper(element, KnownAttribute.PARSER_CLASS);
     String methodName = (generateKotlin) ? GrammarUtil.getKotlinMethodName(rule, element) : GrammarUtil.getJavaMethodName(rule, element);
     List<NavigatablePsiElement> methods = helper.findClassMethods(
       parserClass, methodType, methodName, -1);
@@ -69,7 +70,8 @@ final class BnfRuleLineMarkerProvider extends RelatedItemLineMarkerProvider {
         BnfRule rule = BnfRules.getSynonymTargetOrSelf((BnfRule)parent);
         if (RuleGraphHelper.hasPsiClass(rule)) {
           hasPSI = true;
-          JavaHelper javaHelper = JavaHelper.getJavaHelper(rule);
+          // the PSI is generated: look it up in the PSI output folder, not in the input path
+          JavaHelper javaHelper = JavaHelper.getJavaHelper(rule, KnownAttribute.PSI_PACKAGE);
           Couple<String> names = CommonRendererUtils.getQualifiedRuleClassName(rule);
           for (String className : new String[]{names.first, names.second}) {
             NavigatablePsiElement aClass = javaHelper.findClass(className);

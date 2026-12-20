@@ -35,7 +35,8 @@ class GrammarPsiImplUtil {
     BnfLiteralExpression value = o.getLiteralExpression();
     if (id == null || value != null) return PsiReference.EMPTY_ARRAY;
     String psiImplUtilClass = getRootAttribute(attr, KnownAttribute.PSI_IMPL_UTIL_CLASS);
-    JavaHelper javaHelper = JavaHelper.getJavaHelper(o);
+    // the methods come from psiImplUtilClass and mixin: look them up in their input path, as the generator does
+    JavaHelper javaHelper = JavaHelper.getJavaHelper(o, KnownAttribute.PSI_IMPL_UTIL_CLASS);
 
     return new PsiReference[] {
       new PsiPolyVariantReferenceBase<>(o, TextRange.from(id.getStartOffsetInParent(), id.getTextLength())) {

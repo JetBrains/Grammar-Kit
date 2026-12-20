@@ -15,7 +15,9 @@ import org.intellij.grammar.psi.BnfAttr;
 import org.intellij.grammar.psi.BnfAttributes;
 import org.intellij.grammar.psi.BnfExpression;
 import org.intellij.grammar.psi.BnfFile;
+import org.intellij.grammar.psi.BnfListEntry;
 import org.intellij.grammar.psi.BnfStringLiteralExpression;
+import org.intellij.grammar.psi.BnfValueList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -25,6 +27,10 @@ import java.nio.file.Path;
  * Shows the absolute filesystem location that a path BNF
  * attribute resolves to. Path resolution is delegated to {@link BnfPaths}, which is the single
  * source of truth for path-attribute resolution across the IDE and the build context.
+ *
+ * <p>Handles both forms: a single string literal ({@code psiInputPath="../psi"}) and a
+ * {@link BnfValueList list expression} ({@code psiInputPath=["../psi" "../shared"]}), one hint
+ * per folder in the latter case.
  */
 final class BnfPathAttributeInlayHintsProvider implements InlayHintsProvider, DumbAware {
 
@@ -45,6 +51,12 @@ final class BnfPathAttributeInlayHintsProvider implements InlayHintsProvider, Du
       BnfFile bnfFile = (BnfFile)attr.getContainingFile();
       if (expression instanceof BnfStringLiteralExpression literal) {
         addHint(literal, bnfFile, sink);
+      }
+      else if (expression instanceof BnfValueList list) {
+        for (BnfListEntry entry : list.getListEntryList()) {
+          BnfStringLiteralExpression literal = entry.getLiteralExpression();
+          if (literal != null) addHint(literal, bnfFile, sink);
+        }
       }
     }
 

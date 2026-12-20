@@ -14,6 +14,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 /**
  * Runs in an isolated JVM (via the {@code testMain} Gradle task) so that
@@ -471,6 +472,32 @@ public class MainTest extends TestCase {
     assertNotNull("Expected TestParser.java under " + output, findFile(output, "TestParser.java"));
     assertNotNull("Expected Item.java under " + output, findFile(output, "Item.java"));
     assertFalse("Nothing must go to the grammar's parserOutputPath", new File(inputDir, "gen").exists());
+  }
+
+  /** --input-path and --psi-input are repeatable: every occurrence adds a folder, in order. */
+  public void testInputFlagsAreRepeatable() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    Path a = new File(inputDir, "a").toPath().toAbsolutePath().normalize();
+    Path b = new File(inputDir, "b").toPath().toAbsolutePath().normalize();
+    CliArgs args = CliArgs.parse(new String[]{
+      inputDir + "/Grammar.bnf", "--input-path", a.toString(), "--psi-input", a.toString(), "--input-path", b.toString(),
+      "--psi-input", b.toString(), "--parser-output", inputDir.getPath()}, System.out, System.err);
+    assertEquals(List.of(a, b), args.paths().get(KnownAttribute.INPUT_PATH));
+    assertEquals(List.of(a, b), args.paths().get(KnownAttribute.PSI_INPUT_PATH));
+  }
+
+  /** The folders of a repeated input flag replace the grammar's input path as a whole, with one conflict warning. */
+  public void testRepeatedInputFlagOverridesGrammarInputPath() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("psiInputPath=\"src\""));
+    Path a = new File(inputDir, "a").toPath().toAbsolutePath().normalize();
+    Path b = new File(inputDir, "b").toPath().toAbsolutePath().normalize();
+
+    assertEquals(0, Main.run(new String[]{inputDir + "/Grammar.bnf", "--parser-output", output.getAbsolutePath(),
+      "--psi-input", a.toString(), "--psi-input", b.toString()}));
+    assertContains(stdErr(), "warning: psiInputPath: CLI value '" + List.of(a, b) + "' overrides grammar value '" +
+                             inputDir.toPath().toAbsolutePath().normalize().resolve("src") + "'");
   }
 
   private String stdOut() { return capturedOut.toString(); }

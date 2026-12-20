@@ -6,6 +6,8 @@ package org.intellij.grammar.java;
 
 import com.intellij.psi.*;
 import com.intellij.util.*;
+import org.intellij.grammar.BnfPaths;
+import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.psi.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -40,14 +42,30 @@ import java.util.*;
 public abstract class JavaHelper {
 
   /**
-   * Returns the {@link JavaHelper} to use for the given {@code context}. Inside the IDE this is the
-   * project-level {@link PsiHelper} service registered in {@code plugin-java.xml}. When no service is
-   * available (e.g. light tests, command-line usage), falls back to a fresh {@link AsmHelper} so the
-   * caller still gets bytecode-driven introspection rather than {@code null}.
+   * Returns the {@link JavaHelper} to use for the given {@code context}. Inside the IDE this is a
+   * fresh {@code PsiHelper} produced by the project-level {@code PsiHelperFactory} service
+   * (registered in {@code plugin-java.xml}); the factory bakes a {@code *InputPath}-derived search
+   * scope into the helper based on {@code context}'s position in the BNF tree. When no service is
+   * available (e.g. light tests, command-line usage), falls back to a fresh {@link AsmHelper} so
+   * the caller still gets bytecode-driven introspection rather than {@code null}.
    */
   public static JavaHelper getJavaHelper(@NotNull PsiElement context) {
-    JavaHelper service = context.getProject().getService(JavaHelper.class);
-    return service == null ? new AsmHelper() : service;
+    PsiHelperFactory factory = context.getProject().getService(PsiHelperFactory.class);
+    return factory == null ? new AsmHelper() : factory.getInstance(context);
+  }
+
+  /**
+   * Returns the {@link JavaHelper} that looks classes up where the grammar of {@code context}
+   * places the classes of {@code attribute}, wherever {@code context} is: the input path for a
+   * class the grammar names (e.g. {@code psiImplUtilClass}), the output folder for a generated
+   * class (e.g. {@code parserClass}). Falls back to {@link #getJavaHelper(PsiElement)} outside a
+   * BNF file.
+   */
+  public static JavaHelper getJavaHelper(@NotNull PsiElement context, @NotNull KnownAttribute<?> attribute) {
+    PsiHelperFactory factory = context.getProject().getService(PsiHelperFactory.class);
+    if (factory == null) return new AsmHelper();
+    if (!(context.getContainingFile() instanceof BnfFile bnfFile)) return factory.getInstance(context);
+    return factory.getInstance(BnfPaths.resolve(bnfFile), attribute);
   }
 
   /**

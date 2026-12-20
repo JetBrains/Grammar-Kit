@@ -86,6 +86,12 @@ BnfFile:SelfBnf.bnf
         PsiElement(=)('=')
         BNF_STRING_LITERAL_EXPRESSION: "org.intellij.grammar.psi.impl.GrammarPsiImplUtil"
           PsiElement(string)('"org.intellij.grammar.psi.impl.GrammarPsiImplUtil"')
+      PsiWhiteSpace('\n  ')
+      BNF_ATTR:inputPath
+        PsiElement(id)('inputPath')
+        PsiElement(=)('=')
+        BNF_STRING_LITERAL_EXPRESSION: ".."
+          PsiElement(string)('".."')
       PsiWhiteSpace('\n\n  ')
       BNF_ATTR:elementTypeHolderClass
         PsiElement(id)('elementTypeHolderClass')

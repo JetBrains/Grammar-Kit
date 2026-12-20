@@ -10,14 +10,16 @@ import java.io.PrintStream;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Parsed CLI invocation. {@code paths} holds explicit absolute path overrides keyed by
- * the corresponding {@link KnownAttribute}, each a one-element list like the values of
- * {@link BnfPaths#collectExplicitPaths}. {@code grammarPatterns} are the grammar-file
+ * the corresponding {@link KnownAttribute}: each value is a list, so that a repeated flag of a
+ * multi-valued input attribute ({@code --input-path}, {@code --psi-input}) keeps every folder;
+ * single-valued flags carry a one-element list. {@code grammarPatterns} are the grammar-file
  * arguments (one entry under the new form, one or more under the legacy form). The legacy
  * {@code <output-dir>} sets every output attribute, as if each output flag named it.
  */
@@ -93,7 +95,15 @@ record CliArgs(@NotNull Map<KnownAttribute<?>, List<Path>> paths,
           throw new UsageException(1, "Missing value for " + a);
         }
         Path value = toAbsolute(args[i + 1]);
-        paths.put(attr, List.of(value));
+        if (BnfPaths.INPUTS.contains(attr)) {
+          // repeatable: every occurrence adds a folder, in command-line order
+          List<Path> values = new ArrayList<>(paths.getOrDefault(attr, List.of()));
+          if (!values.contains(value)) values.add(value);
+          paths.put(attr, List.copyOf(values));
+        }
+        else {
+          paths.put(attr, List.of(value));
+        }
         i += 2;
         continue;
       }

@@ -13,12 +13,13 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Immutable snapshot of every path-attribute resolution for a single
+ * Immutable snapshot of every {@code *InputPath} / {@code *OutputPath} resolution for a single
  * BNF file. Pure data holder — no inference, no cascade. The map passed in is treated as the
  * fully resolved view: {@link #path} and {@link #pathString} are direct map lookups.
  *
  * <p>Each attribute resolves to a {@link List} of paths: a single-valued attribute carries a
- * one-element list. {@link #path} returns the first element for callers that need one
+ * one-element list, a multi-valued input attribute ({@code inputPath}, {@code psiInputPath}) one
+ * entry per declared folder. {@link #path} returns the first element for callers that need one
  * directory; {@link #paths} returns the whole list.
  *
  * <p>Build via {@link BnfPaths#resolve(org.intellij.grammar.psi.BnfFile)} for a real file
@@ -41,9 +42,9 @@ public final class BnfPathsResolution {
 
   /**
    * Effective absolute on-disk path for {@code attribute}, or {@code null} when the resolution
-   * has no value for it (typically an output attribute on a resolution that has no
-   * {@code parserOutputPath} root). For a multi-valued attribute this is the first folder of
-   * {@link #paths}.
+   * has no value for it (typically an input attribute the user didn't set, or an output
+   * attribute on a resolution that has no {@code parserOutputPath} root). For a multi-valued
+   * attribute this is the first folder of {@link #paths}.
    */
   public @Nullable Path path(@NotNull KnownAttribute<?> attribute) {
     List<Path> list = myPaths.get(attribute);

@@ -17,11 +17,14 @@ import com.intellij.util.ObjectUtils;
 import com.intellij.util.containers.ContainerUtil;
 import com.intellij.util.containers.JBIterable;
 import com.intellij.util.containers.MultiMap;
+import org.intellij.grammar.BnfPaths;
 import org.intellij.grammar.BnfPathsResolution;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.analysis.BnfFirstNextAnalyzer;
 import org.intellij.grammar.generator.NodeCalls.*;
+import org.intellij.grammar.generator.java.JavaNames;
 import org.intellij.grammar.java.JavaHelper;
+import org.intellij.grammar.java.PsiHelperFactory;
 import org.intellij.grammar.psi.*;
 import org.intellij.grammar.psi.impl.GrammarUtil;
 import org.jetbrains.annotations.NotNull;
@@ -89,6 +92,9 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
   protected final BnfFirstNextAnalyzer myFirstNextAnalyzer;
   protected final ExpressionHelper myExpressionHelper;
   protected final JavaHelper myJavaHelper;
+  private final @NotNull Map<KnownAttribute<?>, JavaHelper> myScopedHelpers = new HashMap<>();
+  /** Whether a class named by an attribute is outside the input path, by "attribute class"; each class is reported once. */
+  private final @NotNull Map<String, Boolean> myInputScopeChecks = new HashMap<>();
 
   final @NotNull Map<String, RuleInfo> myRuleInfos = new TreeMap<>();
 
@@ -227,6 +233,53 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
 
   protected void closeOutput() {
     myPrinter.close();
+  }
+
+  /**
+   * Returns a {@link JavaHelper} whose class-lookup scope is narrowed by the {@code *InputPath}
+   * sibling of {@code attribute}, anchored at the BNF psi node that declares it. When the
+   * attribute is not declared in the grammar, falls back to the rule (or file) — in which case
+   * only the global {@code inputPath} default applies.
+   */
+  protected final @NotNull JavaHelper helperFor(@Nullable BnfRule rule, @NotNull KnownAttribute<?> attribute) {
+    // BnfPaths.referencePaths consults grammar-level (root) attributes; per-rule scoping is not
+    // supported today. The rule parameter is retained for callers' clarity and future expansion.
+    PsiHelperFactory factory = myFile.getProject().getService(PsiHelperFactory.class);
+    if (factory == null) {
+      // Headless / CLI: AsmHelper has no scope concept; one shared instance is sufficient.
+      return myJavaHelper;
+    }
+    return myScopedHelpers.computeIfAbsent(attribute, attr -> factory.getInstance(myPaths, attr));
+  }
+
+  /**
+   * Warns once per class when {@code className}, named by {@code attribute} (mixin, extends,
+   * stubClass, implements, psiImplUtilClass), is a project class outside the {@code *InputPath} scope of the attribute:
+   * the generator then cannot see its methods and silently emits different PSI. The warning goes
+   * through {@link #addWarning}, never into the generated code. Headless runs have no project
+   * index and no scope, so they skip the check.
+   *
+   * @return whether the class is outside the input path, reported now or before
+   */
+  protected final boolean checkInputScope(@Nullable String className, @NotNull KnownAttribute<?> attribute) {
+    // a name without a dot is a rule (extends=rule) or a class of the default package
+    if (StringUtil.isEmpty(className) || !className.contains(".")) return false;
+    String rawClassName = JavaNames.getRawClassName(className);
+    return myInputScopeChecks.computeIfAbsent(attribute.getName() + " " + rawClassName,
+                                              key -> reportClassOutsideInputScope(rawClassName, attribute));
+  }
+
+  private boolean reportClassOutsideInputScope(@NotNull String className, @NotNull KnownAttribute<?> attribute) {
+    PsiHelperFactory factory = myFile.getProject().getService(PsiHelperFactory.class);
+    if (factory == null) return false;
+    var root = factory.findClassRootOutsideScope(myPaths, attribute, className);
+    if (root == null) return false;
+    KnownAttribute<?> inputAttribute = ObjectUtils.notNull(BnfPaths.INPUT_FOR.get(attribute), KnownAttribute.INPUT_PATH);
+    addWarning(myFile.getName() + ": " + attribute.getName() + " class " + className + " is outside the input path " +
+               StringUtil.join(BnfPaths.referencePaths(myPaths, attribute), ", ") + " but found in " + root.getPath() +
+               "; its methods are not used for generation. Add the folder that holds it to " + inputAttribute.getName() +
+               " (or inputPath)");
+    return true;
   }
 
   public void out(String s, Object... args) {

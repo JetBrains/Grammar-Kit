@@ -47,6 +47,8 @@ public class Main {
     map.put("--element-type-holder-output",             KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
     map.put("--syntax-element-type-holder-output",      KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
     map.put("--element-type-converter-factory-output",  KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH);
+    map.put("--input-path",                             KnownAttribute.INPUT_PATH);
+    map.put("--psi-input",                              KnownAttribute.PSI_INPUT_PATH);
     return Map.copyOf(map);
   }
 
@@ -120,7 +122,8 @@ public class Main {
     out.println("Usage: Main <grammar-file> [options]");
     out.println("Options:");
     for (Map.Entry<String, KnownAttribute<?>> e : FLAG_TO_ATTR.entrySet()) {
-      out.println("  " + e.getKey() + " <path>   sets " + e.getValue().getName());
+      String repeatable = BnfPaths.INPUTS.contains(e.getValue()) ? " (repeatable)" : "";
+      out.println("  " + e.getKey() + " <path>   sets " + e.getValue().getName() + repeatable);
     }
     out.println("  --strict-paths            fail on CLI/grammar path conflicts");
     out.println();
@@ -181,7 +184,7 @@ public class Main {
       throw new UsageException(1, "error: no parser output directory for " + grammarFile.getPath() +
                                   ": pass --parser-output <dir> or set parserOutputPath in the grammar");
     }
-    BnfPathsResolution paths = BnfPaths.resolveExplicit(merged);
+    BnfPathsResolution paths = BnfPaths.resolveExplicit(merged, bnfParent);
 
     JavaParserGenerator generator = new JavaParserGenerator((BnfFile)bnfFile,
                                                             grammarDir.getAbsolutePath(),

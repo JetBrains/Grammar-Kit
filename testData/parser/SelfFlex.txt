@@ -86,6 +86,12 @@ BnfFile:SelfFlex.bnf
         PsiElement(=)('=')
         BNF_STRING_LITERAL_EXPRESSION: "org.intellij.jflex.psi.impl.JFlexPsiImplUtil"
           PsiElement(string)('"org.intellij.jflex.psi.impl.JFlexPsiImplUtil"')
+      PsiWhiteSpace('\n  ')
+      BNF_ATTR:inputPath
+        PsiElement(id)('inputPath')
+        PsiElement(=)('=')
+        BNF_STRING_LITERAL_EXPRESSION: ".."
+          PsiElement(string)('".."')
       PsiWhiteSpace('\n\n  ')
       BNF_ATTR:elementTypeHolderClass
         PsiElement(id)('elementTypeHolderClass')

@@ -15,7 +15,8 @@ import java.util.Map;
 
 /**
  * Merges CLI-supplied path overrides with paths declared in the grammar file.
- * Per-attribute semantics: CLI wins on collision. When both sides set the same attribute to
+ * Per-attribute semantics: CLI wins on collision; for a multi-valued input attribute the CLI
+ * folders replace the grammar ones as a whole. When both sides set the same attribute to
  * different absolute paths, a conflict is reported. In strict mode, conflicts abort
  * generation; otherwise they are printed as warnings and the CLI value takes effect.
  */

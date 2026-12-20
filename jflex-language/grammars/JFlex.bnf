@@ -13,6 +13,7 @@
   psiPackage="org.intellij.jflex.psi"
   psiImplPackage="org.intellij.jflex.psi.impl"
   psiImplUtilClass="org.intellij.jflex.psi.impl.JFlexPsiImplUtil"
+  inputPath=".."
 
   elementTypeHolderClass="org.intellij.jflex.psi.JFlexTypes"
   syntaxElementTypeHolderClass="org.intellij.jflex.JFlexTypes"

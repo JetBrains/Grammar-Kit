@@ -1,0 +1,11 @@
+<html>
+<body>
+Reports a <code>mixin</code>, <code>implements</code>, <code>psiImplUtilClass</code>, <code>extends</code> or <code>stubClass</code> class
+that is in the project sources but outside the <code>psiInputPath</code> (or <code>inputPath</code>) folders of the grammar.
+<p>The parser generator looks up the project classes that a grammar names only under its input paths. The default is the folder
+of the grammar file. Library classes are always found. A project class outside the input paths is not seen, so the generated PSI
+silently loses the methods and constructors that come from it.</p>
+<p>The quick-fix adds the source root that holds the class to the input path list, relative to the grammar file. When
+<code>inputPath</code> is not set, it also keeps the folder of the grammar file in the list.</p>
+</body>
+</html>

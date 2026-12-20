@@ -1,0 +1,26 @@
+<html>
+<body>
+A path to generate PSI interfaces, implementation classes, and the visitor in, resolved
+<b>relative to the BNF file's parent directory</b>. Used for separating PSI logic from the parser;
+required when a Syntax-API parser is intended to be KMP-compatible. Applies to both Java and Kotlin
+(syntax-API) generation. When unset, PSI files are written next to the parser.
+The <code>IElementType</code> holder and the element-type converter factory follow this folder
+unless <code>elementTypeHolderOutputPath</code> / <code>elementTypeConverterFactoryOutputPath</code>
+are set; the Kotlin syntax element-type holder stays with the parser.
+Replaces the deprecated <code>psiOutputPath</code> and wins when both are set.
+
+<h2>Examples:</h2>
+<pre><code>
+  {
+    //Given that BNF file is located at "path/to/project/someModule/src/main/grammars/grammar.bnf"
+    //Resulting PSI files would be placed in "path/to/project/someModule/src/main/someOtherModule/output/..."
+    psiOutputDir="../someOtherModule/output"
+  }
+</code></pre>
+
+<p><b>CLI override:</b> the headless generator accepts <code>--psi-output &lt;path&gt;</code>.
+When both this attribute and the CLI flag specify different paths, the CLI value wins and a
+warning is printed. Pass <code>--strict-paths</code> to make such conflicts fatal.</p>
+
+</body>
+</html>

@@ -17,6 +17,7 @@ import com.intellij.util.ObjectUtils;
 import com.intellij.util.containers.ContainerUtil;
 import com.intellij.util.containers.JBIterable;
 import com.intellij.util.containers.MultiMap;
+import org.intellij.grammar.BnfPathsResolution;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.analysis.BnfFirstNextAnalyzer;
 import org.intellij.grammar.generator.NodeCalls.*;
@@ -29,6 +30,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.File;
 import java.io.IOException;
 import java.util.*;
+import java.util.function.Function;
 
 import static java.lang.String.format;
 import static org.intellij.grammar.generator.ParserGeneratorUtil.ConsumeType;
@@ -64,12 +66,13 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
    * The input BNF file to generate the parser from.
    */
   protected final @NotNull BnfFile myFile;
-  protected final @NotNull String myOutputPath;
+  protected final @NotNull BnfPathsResolution myPaths;
 
   /**
-   * The package prefix to use for the generated parser.
+   * The package prefix of each output folder, by the folder path: the leading part of a class
+   * package that the folder does not repeat as subfolders (the package prefix of a source root).
    */
-  protected final @NotNull String myPackagePrefix;
+  protected final @NotNull Function<? super String, String> myPackagePrefixes;
   protected final @NotNull String mySourcePath;
   protected final @Nullable String myGrammarRoot;
   protected final @Nullable String myGrammarRootParser;
@@ -131,19 +134,19 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
 
   protected Generator(@NotNull BnfFile psiFile,
                       @NotNull String sourcePath,
-                      @NotNull String outputPath,
-                      @NotNull String packagePrefix,
+                      @NotNull Function<? super String, String> packagePrefixes,
                       @NotNull String outputFileExtension,
                       @NotNull OutputOpener outputOpener,
-                      @NotNull NameRenderer nameRenderer) {
+                      @NotNull NameRenderer nameRenderer,
+                      @NotNull BnfPathsResolution paths) {
     myFile = psiFile;
 
     G = new GenOptions(psiFile);
     N = G.names;
     R = nameRenderer;
     mySourcePath = sourcePath;
-    myOutputPath = outputPath;
-    myPackagePrefix = packagePrefix;
+    myPaths = paths;
+    myPackagePrefixes = packagePrefixes;
     myOutputFileExtension = outputFileExtension;
     myOpener = outputOpener;
 
@@ -208,12 +211,17 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
   }
 
   /**
-   * Resolves {@code className} to a file under {@link #myOutputPath} (stripping {@link #myPackagePrefix})
-   * and installs a fresh {@link FilePrinter} as the current output sink.
+   * Opens an output file for {@code className} under {@code basePath} (with the package prefix of
+   * {@code basePath} in {@link #myPackagePrefixes} stripped from the FQN), and installs a fresh {@link FilePrinter} as the current output sink.
+   * Callers pass the resolved path attribute that owns the artifact, e.g.
+   * {@code myPaths.pathString(KnownAttribute.PARSER_OUTPUT_PATH)} —
+   * {@link BnfPathsResolution#pathString} throws if the attribute has no value, so a missing
+   * directory surfaces at the call site rather than here.
    */
-  protected void openOutput(String className) throws IOException {
-    String classNameAdjusted = myPackagePrefix.isEmpty() ? className : StringUtil.trimStart(className, myPackagePrefix + ".");
-    File file = new File(myOutputPath, classNameAdjusted.replace('.', File.separatorChar) + "." + myOutputFileExtension);
+  protected void openOutput(@NotNull String className, @NotNull String basePath) throws IOException {
+    String packagePrefix = myPackagePrefixes.apply(basePath);
+    String classNameAdjusted = packagePrefix.isEmpty() ? className : StringUtil.trimStart(className, packagePrefix + ".");
+    File file = new File(basePath, classNameAdjusted.replace('.', File.separatorChar) + "." + myOutputFileExtension);
     myPrinter = new FilePrinter(myOpener.openOutput(className, file, myFile));
   }
 

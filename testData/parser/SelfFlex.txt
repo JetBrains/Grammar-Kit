@@ -104,12 +104,6 @@ BnfFile:SelfFlex.bnf
         PsiElement(=)('=')
         BNF_STRING_LITERAL_EXPRESSION: "org.intellij.jflex.parser.JFlexParserUtil"
           PsiElement(string)('"org.intellij.jflex.parser.JFlexParserUtil"')
-      PsiWhiteSpace('\n  ')
-      BNF_ATTR:psiOutputPath
-        PsiElement(id)('psiOutputPath')
-        PsiElement(=)('=')
-        BNF_STRING_LITERAL_EXPRESSION: "grammar-kit/psi"
-          PsiElement(string)('"grammar-kit/psi"')
       PsiWhiteSpace('\n\n  ')
       BNF_ATTR:elementTypePrefix
         PsiElement(id)('elementTypePrefix')

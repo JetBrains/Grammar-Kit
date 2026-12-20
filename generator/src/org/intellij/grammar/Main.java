@@ -15,6 +15,8 @@ import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Command-line interface to parser generator.
@@ -109,11 +111,13 @@ public class Main {
       DebugUtil.psiToString(bnfFile, false);
     }
 
+    // <output-dir> receives every artifact: the output cascade sends each one to the parser folder
+    BnfPathsResolution paths = BnfPaths.resolveExplicit(Map.of(KnownAttribute.PARSER_OUTPUT_PATH, List.of(output.getAbsoluteFile().toPath())));
     JavaParserGenerator generator = new JavaParserGenerator((BnfFile)bnfFile,
                                                             grammarDir.getAbsolutePath(),
-                                                            output.getAbsolutePath(),
                                                             "",
-                                                            OutputOpener.DEFAULT);
+                                                            OutputOpener.DEFAULT,
+                                                            paths);
     generator.generate();
     return true;
   }

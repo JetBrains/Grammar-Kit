@@ -17,7 +17,6 @@
   elementTypeHolderClass="org.intellij.jflex.psi.JFlexTypes"
   syntaxElementTypeHolderClass="org.intellij.jflex.JFlexTypes"
   syntaxParserUtilObject="org.intellij.jflex.parser.JFlexParserUtil"
-  psiOutputPath="grammar-kit/psi"
 
   elementTypePrefix="FLEX_"
   elementTypeClass="org.intellij.jflex.psi.JFlexCompositeElementType"

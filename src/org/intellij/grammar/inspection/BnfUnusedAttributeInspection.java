@@ -6,9 +6,11 @@ package org.intellij.grammar.inspection;
 
 import com.intellij.codeInspection.LocalInspectionTool;
 import com.intellij.codeInspection.LocalInspectionToolSession;
+import com.intellij.codeInspection.ProblemHighlightType;
 import com.intellij.codeInspection.ProblemsHolder;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.psi.PsiElementVisitor;
+import org.intellij.grammar.GrammarKitBundle;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.psi.BnfAttr;
 import org.intellij.grammar.psi.BnfVisitor;
@@ -28,7 +30,11 @@ final class BnfUnusedAttributeInspection extends LocalInspectionTool {
       @Override
       public Void visitAttr(@NotNull BnfAttr o) {
         String name = o.getName();
-        if (!StringUtil.toUpperCase(name).equals(name) && getAttribute(name) == null) {
+        if (KnownAttribute.PSI_OUTPUT_PATH.getName().equals(name)) {
+          holder.registerProblem(o.getId(), GrammarKitBundle.message("inspection.message.deprecated.psi.output.path"),
+                                 ProblemHighlightType.LIKE_DEPRECATED);
+        }
+        else if (!StringUtil.toUpperCase(name).equals(name) && getAttribute(name) == null) {
           KnownAttribute<?> newAttr = getCompatibleAttribute(name);
           String text = newAttr == null ? "Unused attribute" : "Deprecated attribute, use '" + newAttr.getName() + "' instead";
           holder.registerProblem(o.getId(), text);

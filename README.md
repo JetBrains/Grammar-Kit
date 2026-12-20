@@ -267,3 +267,77 @@ Element type constants are generated as `val` declarations in a Kotlin `object` 
 
 [jb:slack]: https://plugins.jetbrains.com/slack
 [jb:x]: https://x.com/JBPlatform
+
+Headless CLI
+------------
+
+Grammar-Kit ships a headless entry point at `org.intellij.grammar.Main` for build scripts and CI:
+
+```
+java -cp <grammar-kit-and-deps> org.intellij.grammar.Main <grammar-file> [options]
+```
+
+The grammar file can be a path or a glob pattern (e.g. `grammars/*.bnf`). Output and input directories can be set per-attribute either inside the grammar header or via CLI flags — flags mirror the attribute names:
+
+| Flag                                             | Grammar attribute                       |
+|--------------------------------------------------|-----------------------------------------|
+| `--parser-output <path>`                         | `parserOutputPath`                      |
+| `--psi-output <path>`                            | `psiOutputDir`                          |
+| `--element-type-holder-output <path>`            | `elementTypeHolderOutputPath`           |
+| `--syntax-element-type-holder-output <path>`     | `syntaxElementTypeHolderOutputPath`     |
+| `--element-type-converter-factory-output <path>` | `elementTypeConverterFactoryOutputPath` |
+| `--input-path <path>` (repeatable)               | `inputPath`                             |
+| `--psi-input <path>` (repeatable)                | `psiInputPath`                          |
+
+The new form needs a parser output directory: from `--parser-output` or from `parserOutputPath` in the grammar. Without one it stops with a usage error before generating anything.
+
+**Setting paths in the grammar.** All seven path attributes can also be declared in the grammar header. Values are resolved relative to the BNF file's parent directory; an empty string is treated as unset. The IDE's *Generate Parser* action and the headless CLI honor the same attributes, so a grammar that pins its layout works the same way in both:
+
+```
+{
+  parserClass="com.example.MyParser"
+  parserOutputPath="../build/gen"          // where the parser file lands
+  psiOutputDir="../build/gen-psi"          // PSI separated from parser
+  elementTypeHolderOutputPath="../build/gen-types"
+
+  inputPath=".."                           // where the IDE and the generator look up
+                                           // the classes the grammar names
+  psiInputPath=["../psi-src" "../util-src"] // optional override for psiImplUtilClass,
+                                           // mixin, extends, stubClass and implements
+}
+```
+
+Per-attribute documentation is available via Ctrl-Q / Cmd-J on the attribute name in the IDE.
+
+**`psiOutputPath` is deprecated.** It predates the attributes above and keeps its old meaning: relative to the content root of the grammar, honored only in Kotlin (syntax-API) mode in the IDE, ignored in Java mode and by the CLI. Use `psiOutputDir`, which is relative to the grammar file's folder and works in both modes; it wins when both are set. The IDE marks `psiOutputPath` as deprecated, and generation prints a warning.
+
+**Per-attribute precedence.** There is no single global output directory anymore: every path attribute is resolved on its own. A CLI flag overrides only the attribute it names and leaves every other grammar-declared path untouched.
+
+**What an unset output path falls back to.** Output paths form a two-level chain rooted at `parserOutputPath`:
+
+- `parserOutputPath` — when unset, the IDE infers it from the `parserClass` package, the same guess the IDE's *Generate Parser* action has always made. Grammars that declare no path attributes at all therefore keep generating exactly where they used to. The CLI does not infer it.
+- `psiOutputDir` — falls back to `parserOutputPath`.
+- `syntaxElementTypeHolderOutputPath` — falls back to `parserOutputPath`: the Kotlin parser references the syntax element types, so they stay with it.
+- `elementTypeHolderOutputPath` and `elementTypeConverterFactoryOutputPath` — fall back to the *effective* `psiOutputDir`, i.e. to the PSI directory when one is set and to the parser directory otherwise. The `IElementType` artifacts reference the PSI, so they travel with it.
+
+So passing only `--parser-output` puts every generated artifact in one directory, which is what most projects want.
+
+**What the input paths do.** Input paths never affect where code is written. They bound the directory trees searched when the IDE and the generator look up the project classes the grammar names — `parserUtilClass`, `mixin`, `implements`, `psiImplUtilClass`, `extends` and friends. Each input path takes one folder or a list of folders, e.g. `psiInputPath=["../psi-src" "../util-src"]`; the lookup covers the union of the folders. They bound the project sources only: library classes, such as those of the IntelliJ SDK or of a jar, are always found.
+
+- `psiInputPath` — covers `psiImplUtilClass`, `mixin`, `extends`, `stubClass` and `implements`; falls back to every folder of `inputPath`.
+- `inputPath` — covers every other class attribute; **when unset it is the BNF file's own folder, not the whole project**. The lookup stays bounded on purpose, so that a generator which reads sources does not have to parse the whole project. Widen it if a referenced class lives outside that folder, for example `inputPath=".."` for a grammar in `<module>/grammars` with its classes in `<module>/src`. Include the folder of earlier generated PSI too when the grammar refers to it.
+- Attributes that name *generated* classes (`parserClass`, `psiPackage`, `psiImplPackage`, the element-type holder classes) are resolved against their own output path instead, never against `inputPath`.
+
+A class outside the input path is not seen, so the PSI methods, constructors or stub type it provides are not generated. This is not silent: the *Class outside the input path* inspection marks a `mixin`, `extends`, `stubClass`, `implements` or `psiImplUtilClass` value that names a project class outside the scope, with a quick fix that adds the source root of the class to `inputPath` (or to `psiInputPath` when the grammar sets it), keeping the folders already there — for an unset `inputPath` it writes `inputPath=["." "<root>"]`, so the grammar's folder stays in scope — and IDE generation prints a warning for it.
+
+Only the IDE honors these scopes (as of now). The headless generator resolves classes from the classpath instead, so `--input-path` and `--psi-input` do not change what it generates — they exist so that a build script and a grammar header can be kept in sync and checked with `--strict-paths`. Both flags are repeatable, one folder each; the CLI folders replace the grammar's list as a whole.
+
+**Conflict handling.** When the same attribute is set both on the CLI and in the grammar header with different values, the CLI value wins and a warning is printed to stderr:
+
+```
+warning: parserOutputPath: CLI value '/build/gen' overrides grammar value '/src/gen'
+```
+
+Pass `--strict-paths` to make such conflicts fatal (exit code 1) — useful for CI to catch drift between build scripts and grammar headers. Relative paths, of the grammar file and of the flags, are compared as absolute paths.
+
+**Legacy form.** The old positional invocation `Main <output-dir> <grammars or patterns>` is still accepted but emits a deprecation warning. `<output-dir>` receives every artifact — parser, PSI and element-type holders — as before: it acts as a CLI value for every output attribute, so it wins over `parserOutputPath`, `psiOutputDir` and the other output attributes of the grammar, with the usual conflict warning (never fatal, the legacy form has no `--strict-paths`). Build tools that pass their own target folder, such as the Gradle Grammar-Kit plugin, therefore keep generating into it. New scripts should use the flag form.

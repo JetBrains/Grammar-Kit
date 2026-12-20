@@ -236,9 +236,10 @@ item ::= id '=' expr
 * *syntaxParserUtilObject* (value: FQN string)
   — parser utility object replacing `GeneratedParserUtilBase`.
 
-* *psiOutputPath* (value: path string, relative to content root)
-  — separate output directory for PSI generation. Use this when parser and PSI live in different modules
-  (e.g., KMP shared module for the parser, JVM module for PSI).
+* *psiOutputDir* (value: path string, relative to the grammar file's folder)
+  — separate output directory for PSI generation, in Kotlin and Java mode. Use this when parser and PSI live in different modules (e.g., KMP shared module for the parser, JVM module for PSI). The syntax element types stay with the parser; the `IElementType` holder and the converter factory go with the PSI.
+
+* *psiOutputPath* (value: path string, relative to content root) — **deprecated**, use *psiOutputDir*. Honored only in Kotlin mode in the IDE; ignored in Java mode and by the command-line generator.
 
 **Full example with PSI and factory:**
 
@@ -256,8 +257,8 @@ item ::= id '=' expr
   elementTypeHolderClass="org.intellij.grammar.expression.ExpressionTypes"
   elementTypeFactory="org.intellij.grammar.expression.ExpressionParserDefinition.createType"
 
-  // PSI output in a separate module
-  psiOutputPath="jvm-module/gen"
+  // PSI output in a separate module, relative to this grammar file's folder
+  psiOutputDir="../jvm-module/gen"
 }
 ````
 
@@ -528,6 +529,8 @@ java -jar grammar-kit.jar <output-dir> <grammars-and-dirs>
 // using java -cp
 java -cp grammar-kit.jar;<all-the-needed-jars> org.intellij.grammar.Main <output-dir> <grammars-and-dirs>
 ````
+
+This positional form is deprecated but kept: `<output-dir>` receives every generated file and wins over the output path attributes of the grammar (`parserOutputPath`, `psiOutputDir`, ...), with a warning. The new form takes one grammar file and one flag per path attribute, e.g. `Main <grammar-file> --parser-output <dir> --input-path <dir> --input-path <dir>`; the input flags are repeatable. See [README.md](README.md#headless-cli) for the full list.
 
 To see [expression parser](testData/generator/ExprParser.bnf) in action:
 

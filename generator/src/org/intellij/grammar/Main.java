@@ -1,5 +1,5 @@
 /*
- * Copyright 2011-2025 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license that can be found in the LICENSE file.
+ * Copyright 2011-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license that can be found in the LICENSE file.
  */
 
 package org.intellij.grammar;
@@ -9,33 +9,55 @@ import com.intellij.lang.LanguageBraceMatching;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.impl.DebugUtil;
+import com.intellij.util.containers.ContainerUtil;
 import org.intellij.grammar.generator.JavaParserGenerator;
 import org.intellij.grammar.generator.OutputOpener;
 import org.intellij.grammar.psi.BnfFile;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.Comparator;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.regex.Pattern;
-import java.util.stream.Stream;
+import java.util.Map;
+
+import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 
 /**
  * Command-line interface to parser generator.
  * Required community jars on classpath:
  * app-client.jar, lib-client.jar, opentelemetry.jar, util.jar, util-8.jar, util_rt.jar
  *
+ * <p>New form: {@code generate <grammar-file> [options]}.<br>
+ * Legacy form: {@code generate <output-dir> <grammars or patterns>} (deprecated).
+ *
  * @author gregsh
  * @noinspection UseOfSystemOutOrSystemErr
  */
 public class Main {
-  private final @NotNull BnfParserDefinition parserDefinition;
-  private final @NotNull File output;
+  static final Map<String, KnownAttribute<?>> FLAG_TO_ATTR = buildFlagMap();
 
-  Main(@NotNull BnfParserDefinition parserDefinition, @NotNull File output) {
+  private static Map<String, KnownAttribute<?>> buildFlagMap() {
+    Map<String, KnownAttribute<?>> map = new LinkedHashMap<>();
+    map.put("--parser-output",                          KnownAttribute.PARSER_OUTPUT_PATH);
+    map.put("--psi-output",                             KnownAttribute.PSI_OUTPUT_DIR);
+    map.put("--element-type-holder-output",             KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
+    map.put("--syntax-element-type-holder-output",      KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
+    map.put("--element-type-converter-factory-output",  KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH);
+    map.put("--input-path",                             KnownAttribute.INPUT_PATH);
+    map.put("--psi-input",                              KnownAttribute.PSI_INPUT_PATH);
+    return Map.copyOf(map);
+  }
+
+  private final @NotNull BnfParserDefinition parserDefinition;
+  private final @NotNull CliArgs cliArgs;
+
+  Main(@NotNull BnfParserDefinition parserDefinition, @NotNull CliArgs cliArgs) {
     this.parserDefinition = parserDefinition;
-    this.output = output;
+    this.cliArgs = cliArgs;
   }
 
   public static void main(String[] args) {
@@ -45,31 +67,50 @@ public class Main {
 
   @SuppressWarnings("CallToPrintStackTrace")
   static int run(String[] args) {
+    CliArgs cliArgs;
     try {
-      if (args.length < 2) {
-        System.out.println("Usage: Main <output-dir> <grammars or patterns>");
-        return 0;
-      }
-      String outputPath = args[0];
-      File output = new File(outputPath);
-      if (!output.exists() && !output.mkdirs() || output.isFile()) {
-        System.out.println("Output directory not found: " + output.getAbsolutePath());
-        return 0;
-      }
+      cliArgs = CliArgs.parse(args, System.out, System.err);
+    }
+    catch (UsageException e) {
+      if (e.getMessage() != null) System.err.println(e.getMessage());
+      printUsage(System.out);
+      return e.exitCode;
+    }
 
+    Path parserOutput = ContainerUtil.getFirstItem(cliArgs.paths().get(KnownAttribute.PARSER_OUTPUT_PATH));
+    if (parserOutput != null) {
+      File parserOutputFile = parserOutput.toFile();
+      if (parserOutputFile.exists() && parserOutputFile.isFile()) {
+        System.out.println("Output directory not found: " + parserOutputFile.getAbsolutePath());
+        return 0;
+      }
+      if (!parserOutputFile.exists() && !parserOutputFile.mkdirs()) {
+        System.err.println("Could not create output directory: " + parserOutputFile.getAbsolutePath());
+        return 1;
+      }
+    }
+
+    try {
       LightPsi.init();
       LightPsi.Init.addKeyedExtension(LanguageASTFactory.INSTANCE, BnfLanguage.INSTANCE, new BnfASTFactory(), null);
       LightPsi.Init.addKeyedExtension(LanguageBraceMatching.INSTANCE, BnfLanguage.INSTANCE, new BnfBraceMatcher(), null);
 
-      BnfParserDefinition parserDefinition = new BnfParserDefinition();
-
-      var main = new Main(parserDefinition, output);
-      for (int i = 1; i < args.length; i++) {
-        if (!main.processGrammarFile(args[i])) {
+      var main = new Main(new BnfParserDefinition(), cliArgs);
+      for (String pattern : cliArgs.grammarPatterns()) {
+        if (!main.processGrammarFile(pattern)) {
           return 1;
         }
       }
       return 0;
+    }
+    catch (UsageException e) {
+      System.err.println(e.getMessage());
+      printUsage(System.out);
+      return e.exitCode;
+    }
+    catch (PathConflicts.ConflictException e) {
+      // already printed; just exit
+      return 1;
     }
     catch (Throwable throwable) {
       throwable.printStackTrace();
@@ -77,10 +118,22 @@ public class Main {
     }
   }
 
-  private boolean processGrammarFile(@NotNull String grammar) throws IOException, ClassNotFoundException {
+  private static void printUsage(@NotNull PrintStream out) {
+    out.println("Usage: Main <grammar-file> [options]");
+    out.println("Options:");
+    for (Map.Entry<String, KnownAttribute<?>> e : FLAG_TO_ATTR.entrySet()) {
+      String repeatable = BnfPaths.INPUTS.contains(e.getValue()) ? " (repeatable)" : "";
+      out.println("  " + e.getKey() + " <path>   sets " + e.getValue().getName() + repeatable);
+    }
+    out.println("  --strict-paths            fail on CLI/grammar path conflicts");
+    out.println();
+    out.println("Legacy form (deprecated): Main <output-dir> <grammars or patterns>");
+  }
+
+  private boolean processGrammarFile(@NotNull String grammar) throws IOException, ClassNotFoundException, UsageException {
     var grammarPattern = GrammarPattern.of(grammar);
     if (!grammarPattern.isValid()) {
-      System.err.println("Grammar directory not found: " + grammarPattern.grammarDir.getAbsolutePath());
+      System.err.println("Grammar directory not found: " + grammarPattern.grammarDir().getAbsolutePath());
       return false;
     }
 
@@ -88,25 +141,28 @@ public class Main {
 
     int count = 0;
     for (File grammarFile : grammarFiles) {
-      if (generateGrammar(grammarFile, grammarPattern.grammarDir)) {
-        System.out.println(grammarFile.getName() + " parser generated to " + output.getCanonicalPath());
+      Path parserOut = generateGrammar(grammarFile, grammarPattern.grammarDir());
+      if (parserOut != null) {
+        System.out.println(grammarFile.getName() + " parser generated to " + parserOut);
         count++;
       }
     }
 
     if (count == 0) {
-      System.out.println("No grammars matching '" + grammarPattern.wildCard + "' found in: " + grammarPattern.grammarDir);
+      System.out.println("No grammars matching '" + grammarPattern.wildCard() + "' found in: " + grammarPattern.grammarDir());
     }
 
     return true;
   }
 
-  private boolean generateGrammar(@NotNull File grammarFile, @NotNull File grammarDir) throws IOException, ClassNotFoundException {
+  /** Generates one grammar and returns its parser output dir, or {@code null} when the file is not a grammar. */
+  private @Nullable Path generateGrammar(@NotNull File grammarFile, @NotNull File grammarDir)
+    throws IOException, ClassNotFoundException, UsageException {
     PsiFile bnfFile = LightPsi.parseFile(grammarFile, parserDefinition);
-    if (!(bnfFile instanceof BnfFile)) return false;
+    if (!(bnfFile instanceof BnfFile)) return null;
 
-    // for light-psi-all building:
-    if (output.getAbsolutePath().contains("lightpsi")) {
+    Path parserOutput = ContainerUtil.getFirstItem(cliArgs.paths().get(KnownAttribute.PARSER_OUTPUT_PATH));
+    if (parserOutput != null && parserOutput.toString().contains("lightpsi")) {
       Class.forName("org.jetbrains.annotations.NotNull");
       Class.forName("org.jetbrains.annotations.Nullable");
       Class.forName("org.intellij.lang.annotations.Pattern");
@@ -114,69 +170,28 @@ public class Main {
       DebugUtil.psiToString(bnfFile, false);
     }
 
+    // Absolute and normalized, like the CliArgs flag values: PathConflicts compares paths with
+    // Path.equals, so a relative grammar dir would make every grammar value differ from its flag.
+    Path bnfParent = grammarFile.toPath().toAbsolutePath().normalize().getParent();
+    if (StringUtil.isNotEmpty(getRootAttribute((BnfFile)bnfFile, KnownAttribute.PSI_OUTPUT_PATH))) {
+      // Only the IDE ever honored psiOutputPath (content-root-relative, Kotlin mode); the CLI has no content root.
+      System.err.println("warning: " + grammarFile.getName() + ": psiOutputPath is deprecated and ignored by the " +
+                         "command-line generator; use psiOutputDir (or --psi-output), which is relative to the grammar file's folder");
+    }
+    Map<KnownAttribute<?>, List<Path>> grammarMap = BnfPaths.collectExplicitPaths((BnfFile)bnfFile, bnfParent);
+    Map<KnownAttribute<?>, List<Path>> merged = PathConflicts.merge(cliArgs.paths(), grammarMap, cliArgs.strictPaths(), System.err);
+    if (!merged.containsKey(KnownAttribute.PARSER_OUTPUT_PATH)) {
+      throw new UsageException(1, "error: no parser output directory for " + grammarFile.getPath() +
+                                  ": pass --parser-output <dir> or set parserOutputPath in the grammar");
+    }
+    BnfPathsResolution paths = BnfPaths.resolveExplicit(merged, bnfParent);
+
     JavaParserGenerator generator = new JavaParserGenerator((BnfFile)bnfFile,
                                                             grammarDir.getAbsolutePath(),
-                                                            output.getAbsolutePath(),
                                                             "",
-                                                            OutputOpener.DEFAULT);
+                                                            OutputOpener.DEFAULT,
+                                                            paths);
     generator.generate();
-    return true;
-  }
-
-  private record GrammarPattern(
-    @NotNull File grammarDir,
-    @NotNull Pattern grammarPattern,
-    @NotNull String wildCard
-  ) {
-
-    @NotNull List<File> collectGrammarFiles() {
-      File[] files = grammarDir.listFiles();
-      if (files == null) return List.of();
-
-      return Stream.of(files)
-        // listFiles() order is filesystem-dependent; generate in a stable order instead
-        .sorted(Comparator.comparing(File::getName))
-        .filter(f -> !f.isDirectory() && grammarPattern.matcher(f.getName()).matches())
-        .toList();
-    }
-
-    boolean isValid() {
-      return grammarDir.exists() && grammarDir.isDirectory();
-    }
-
-    static @NotNull Main.GrammarPattern of(@NotNull String grammar) {
-      // '/' as well as the host separator: build scripts routinely hand Windows paths with
-      // forward slashes, which the OS accepts but File.separator alone would not recognize.
-      int idx = Math.max(grammar.lastIndexOf('/'), grammar.lastIndexOf(File.separatorChar));
-      File grammarDir = new File(idx >= 0 ? directoryOf(grammar.substring(0, idx)) : ".");
-      String wildCard = idx >= 0 ? grammar.substring(idx + 1) : grammar;
-      Pattern grammarPattern = Pattern.compile(convertToJavaPattern(wildCard));
-      return new GrammarPattern(grammarDir, grammarPattern, wildCard);
-    }
-
-    /**
-     * Turns the part of the argument before the last separator into a directory that means what
-     * it says. Everything the separator scan leaves behind is already a directory except the two
-     * roots: {@code /Grammar.bnf} leaves {@code ""}, which resolves to the working directory
-     * rather than to the filesystem root, and {@code C:/Grammar.bnf} leaves {@code "C:"}, which
-     * on Windows is the current directory <em>on drive C</em> rather than the drive root.
-     * (On other systems {@code "C:"} is an ordinary relative name, and appending a separator
-     * still names the same directory.)
-     */
-    private static @NotNull String directoryOf(@NotNull String prefix) {
-      if (prefix.isEmpty()) return File.separator;
-      return prefix.length() == 2 && prefix.charAt(1) == ':' && Character.isLetter(prefix.charAt(0))
-             ? prefix + File.separator
-             : prefix;
-    }
-
-    private static @NotNull String convertToJavaPattern(@NotNull String wildcardPattern) {
-      wildcardPattern = StringUtil.replace(wildcardPattern, ".", "\\.");
-      wildcardPattern = StringUtil.replace(wildcardPattern, "*?", ".+");
-      wildcardPattern = StringUtil.replace(wildcardPattern, "?*", ".+");
-      wildcardPattern = StringUtil.replace(wildcardPattern, "*", ".*");
-      wildcardPattern = StringUtil.replace(wildcardPattern, "?", ".");
-      return wildcardPattern;
-    }
+    return paths.path(KnownAttribute.PARSER_OUTPUT_PATH);
   }
 }

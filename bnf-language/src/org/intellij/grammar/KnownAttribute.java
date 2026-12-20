@@ -87,11 +87,27 @@ public class KnownAttribute<T> {
   public static final KnownAttribute<ListValue>    TOKENS                    = create(true, ListValue.class, "tokens", EMPTY_LIST);
 
   //Syntax api
+  // Deprecated: relative to the BNF file's content root and honored only in Kotlin (syntax-api) mode; use PSI_OUTPUT_DIR.
   public static final KnownAttribute<String> PSI_OUTPUT_PATH                      = create(true, String.class, "psiOutputPath", "");
   public static final KnownAttribute<String> SYNTAX_ELEMENT_TYPE_HOLDER_CLASS     = create(true, String.class, "syntaxElementTypeHolderClass", "generated.GeneratedSyntaxElementTypes");
   public static final KnownAttribute<String> SYNTAX_ELEMENT_TYPE_FACTORY          = create(false, String.class, "syntaxElementTypeFactory", null);
   public static final KnownAttribute<String> ELEMENT_TYPE_CONVERTER_FACTORY_CLASS = create(true, String.class, "elementTypeConverterFactoryClass", "generated.GeneratedSyntaxElementTypeConverterFactory");
   public static final KnownAttribute<String> SYNTAX_PARSER_UTIL_OBJECT            = create(true, String.class, "syntaxParserUtilObject", "");
+
+  // Explicit output directory overrides; resolved relative to the BNF file's parent. null = derive default location.
+  public static final KnownAttribute<String> PARSER_OUTPUT_PATH                         = create(true, String.class, "parserOutputPath", null);
+  public static final KnownAttribute<String> PSI_OUTPUT_DIR                             = create(true, String.class, "psiOutputDir", null);
+  public static final KnownAttribute<String> ELEMENT_TYPE_HOLDER_OUTPUT_PATH            = create(true, String.class, "elementTypeHolderOutputPath", null);
+  public static final KnownAttribute<String> SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH     = create(true, String.class, "syntaxElementTypeHolderOutputPath", null);
+  public static final KnownAttribute<String> ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH = create(true, String.class, "elementTypeConverterFactoryOutputPath", null);
+
+  // Input folders; resolved relative to the BNF file's parent. They bound where PsiHelper looks up
+  // project classes named by the grammar (psiInputPath: mixin, extends, stubClass, implements,
+  // psiImplUtilClass; inputPath: the rest, and the fallback of psiInputPath). Unset inputPath = the
+  // BNF file's parent folder, never the whole project. No effect on AsmHelper / ReflectionHelper
+  // (headless, class-loader based). Each takes one folder or a list of folders; the scope is their union.
+  public static final KnownAttribute<ListValue> INPUT_PATH      = create(true, ListValue.class, "inputPath",     EMPTY_LIST);
+  public static final KnownAttribute<ListValue> PSI_INPUT_PATH  = create(true, ListValue.class, "psiInputPath",  EMPTY_LIST);
 
   private final boolean myGlobal;
   private final String myName;

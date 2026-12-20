@@ -6,15 +6,10 @@ package org.intellij.grammar.java;
 
 import com.intellij.openapi.project.IndexNotReadyException;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.roots.ProjectFileIndex;
-import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.util.text.StringUtil;
-import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.openapi.vfs.VirtualFileUtil;
 import com.intellij.psi.*;
 import com.intellij.psi.impl.source.resolve.reference.impl.providers.JavaClassReferenceProvider;
 import com.intellij.psi.search.GlobalSearchScope;
-import com.intellij.psi.search.GlobalSearchScopesCore;
 import com.intellij.psi.util.PsiTreeUtil;
 import com.intellij.util.ArrayUtil;
 import com.intellij.util.IncorrectOperationException;
@@ -22,8 +17,6 @@ import com.intellij.util.ProcessingContext;
 import com.intellij.util.containers.ContainerUtil;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.psi.BnfAttr;
-import org.intellij.grammar.psi.BnfAttributes;
-import org.intellij.grammar.psi.BnfFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -31,6 +24,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 
@@ -51,10 +46,17 @@ import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 final class PsiHelper extends AsmHelper {
   private final JavaPsiFacade myFacade;
   private final PsiElementFactory myElementFactory;
+  private final @Nullable GlobalSearchScope myScope;
+  /**
+   * The ancestors {@link #getSuperClassName} reached, by name. The scope bounds the classes a
+   * grammar names; their supers come from the PSI of those classes, wherever they live.
+   */
+  private final Map<String, PsiClass> myAncestors = new ConcurrentHashMap<>();
 
-  private PsiHelper(@NotNull Project project) {
+  PsiHelper(@NotNull Project project, @Nullable GlobalSearchScope scope) {
     myFacade = JavaPsiFacade.getInstance(project);
     myElementFactory = PsiElementFactory.getInstance(project);
+    myScope = scope;
   }
 
   private static boolean acceptsMethod(PsiElementFactory elementFactory,
@@ -118,19 +120,8 @@ final class PsiHelper extends AsmHelper {
     JavaClassReferenceProvider provider = new JavaClassReferenceProvider() {
       @Override
       public GlobalSearchScope getScope(@NotNull Project project) {
-        BnfFile bnfFile = (BnfFile)element.getContainingFile();
-        if (BnfAttributes.useSyntaxApi(bnfFile)) {
-          String psiPath = getRootAttribute(element, KnownAttribute.PSI_OUTPUT_PATH);
-          if (psiPath.isEmpty()) return null;
-          ProjectFileIndex fileIndex = ProjectRootManager.getInstance(project).getFileIndex();
-          VirtualFile basePath = fileIndex.getContentRootForFile(bnfFile.getVirtualFile());
-          if (basePath == null) return null;
-          VirtualFile psiRoot = VirtualFileUtil.findDirectory(basePath, psiPath);
-          if (psiRoot == null) return null;
-
-          return GlobalSearchScopesCore.directoriesScope(project, true, psiRoot);
-        }
-        return null;
+        // Honor the *InputPath / *OutputPath cascade resolved by PsiHelperFactory; null = platform default.
+        return myScope;
       }
     };
     provider.setOption(JavaClassReferenceProvider.ALLOW_DOLLAR_NAMES, false);
@@ -153,7 +144,9 @@ final class PsiHelper extends AsmHelper {
 
   @Override
   public boolean isPublic(@Nullable NavigatablePsiElement element) {
-    return element instanceof PsiModifierListOwner && ((PsiModifierListOwner)element).hasModifierProperty("public");
+    // findClass falls back to the class loader for a class outside the search scope
+    if (!(element instanceof PsiModifierListOwner)) return super.isPublic(element);
+    return ((PsiModifierListOwner)element).hasModifierProperty("public");
   }
 
   @Override
@@ -165,7 +158,10 @@ final class PsiHelper extends AsmHelper {
   private PsiClass findClassSafe(String className) {
     if (className == null) return null;
     try {
-      return myFacade.findClass(className, GlobalSearchScope.allScope(myFacade.getProject()));
+      PsiClass aClass = myFacade.findClass(className, myScope != null ? myScope : GlobalSearchScope.allScope(myFacade.getProject()));
+      if (aClass != null) return aClass;
+      PsiClass ancestor = myAncestors.get(className);
+      return ancestor != null && ancestor.isValid() ? ancestor : null;
     }
     catch (IndexNotReadyException e) {
       return null;
@@ -197,7 +193,10 @@ final class PsiHelper extends AsmHelper {
   public @Nullable String getSuperClassName(@Nullable String className) {
     PsiClass aClass = findClassSafe(className);
     PsiClass superClass = aClass != null ? aClass.getSuperClass() : null;
-    return superClass != null ? superClass.getQualifiedName() : super.getSuperClassName(className);
+    if (superClass == null) return super.getSuperClassName(className);
+    String superClassName = superClass.getQualifiedName();
+    if (superClassName != null) myAncestors.put(superClassName, superClass);
+    return superClassName;
   }
 
   @Override

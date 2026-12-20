@@ -1,7 +1,10 @@
 <html>
 <body>
-A path to generate PSI-files in, relative to the content root of the BNF file. Used for separating PSI logic from parsers. 
-It is required if a Syntax-API parser is intended to be KMP-compatible. (Kotlin-based generation only)
+<b>Deprecated: use <code>psiOutputDir</code>.</b>
+<p>A path to generate PSI-files in, relative to the content root of the BNF file. Used for separating PSI logic from parsers.
+Honored only in Kotlin-based (syntax-API) generation in the IDE; Java mode and the command-line generator ignore it.
+When the target folder is not a source root, the files go to its <code>gen</code> subfolder.
+<code>psiOutputDir</code> wins when both are set.</p>
 
 <h2>Examples:</h2>
 <pre><code>
@@ -11,6 +14,8 @@ It is required if a Syntax-API parser is intended to be KMP-compatible. (Kotlin-
     psiOutputPath="../someOtherModule/output"
   }
 </code></pre>
+
+<p>To migrate, set <code>psiOutputDir</code> to the same folder written relative to the BNF file's folder.</p>
 
 </body>
 </html>

@@ -13,7 +13,9 @@ import org.intellij.grammar.expression.ExpressionParserTest;
 import org.intellij.grammar.generator.FilePrinterTest;
 import org.intellij.grammar.generator.JavaBnfGeneratorTest;
 import org.intellij.grammar.generator.KotlinBnfGeneratorTest;
+import org.intellij.grammar.generator.OutputPathOverridesTest;
 import org.intellij.grammar.inspection.BnfHighlightingTest;
+import org.intellij.grammar.inspection.BnfInputPathInspectionTest;
 import org.intellij.grammar.parser.TokenSetVariantsTest;
 import org.intellij.grammar.search.BnfFileUseScopeEnlargerTest;
 import org.intellij.grammar.intention.BnfConvertOptExpressionIntentionTest;
@@ -41,6 +43,8 @@ public class BnfTestSuite extends TestCase {
     testSuite.addTestSuite(BnfMoveLeftRightTest.class);
     testSuite.addTestSuite(BnfConvertOptExpressionIntentionTest.class);
     testSuite.addTestSuite(BnfGeneratorPsiTest.class);
+    testSuite.addTestSuite(BnfPathsResolutionTest.class);
+    testSuite.addTestSuite(BnfInputPathInspectionTest.class);
 
     testSuite.addTestSuite(BnfGenerationServiceIntegrationPlatformTest.class);
     testSuite.addTestSuite(JFlexCompletionTest.class);
@@ -62,6 +66,7 @@ public class BnfTestSuite extends TestCase {
       testSuite.addTestSuite(BnfLivePreviewParserTest.class);
       testSuite.addTestSuite(KotlinBnfGeneratorTest.class);
       testSuite.addTestSuite(TokenSetVariantsTest.class);
+      testSuite.addTestSuite(OutputPathOverridesTest.class);
       return testSuite;
     }
   }

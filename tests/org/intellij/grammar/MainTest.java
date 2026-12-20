@@ -13,6 +13,8 @@ import java.io.File;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 /**
  * Runs in an isolated JVM (via the {@code testMain} Gradle task) so that
@@ -277,6 +279,225 @@ public class MainTest extends TestCase {
       if (found != null) return found;
     }
     return null;
+  }
+
+  public void testLegacyFormEmitsDeprecationWarning() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parser-class=\"com.example.TestParser\" }\nroot ::= 'x'");
+
+    assertEquals(0, Main.run(new String[]{output.getAbsolutePath(), inputDir + "/Grammar.bnf"}));
+    assertContains(stdErr(), "deprecated");
+    assertContains(stdErr(), "--parser-output");
+  }
+
+  public void testNewFormParserOutputFlag() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parser-class=\"com.example.TestParser\" }\nroot ::= 'x'");
+
+    assertEquals(0, Main.run(new String[]{
+      inputDir + "/Grammar.bnf", "--parser-output", output.getAbsolutePath()}));
+    File[] generated = output.listFiles();
+    assertNotNull(generated);
+    assertTrue("Expected generated files in output dir", generated.length > 0);
+    assertEquals("New form must not emit deprecation warning, got: " + stdErr(), "", stdErr());
+  }
+
+  public void testNewFormRejectsMultiplePositionals() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "A.bnf"), "{ parser-class=\"a.A\" }\nroot ::= 'a'");
+    FileUtil.writeToFile(new File(inputDir, "B.bnf"), "{ parser-class=\"b.B\" }\nroot ::= 'b'");
+
+    int rc = Main.run(new String[]{
+      inputDir + "/A.bnf", inputDir + "/B.bnf", "--parser-output", output.getAbsolutePath()});
+    assertEquals(1, rc);
+    assertContains(stdErr(), "exactly one grammar file");
+  }
+
+  public void testConflictWarnsByDefault() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File cliOut = FileUtilRt.createTempDirectory("main-test-cli", null, true);
+    File grammarOut = FileUtilRt.createTempDirectory("main-test-gram", null, true);
+    String grammarPath = grammarOut.getAbsolutePath().replace("\\", "\\\\");
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parser-class=\"com.example.TestParser\"\n" +
+                         "  parserOutputPath=\"" + grammarPath + "\" }\nroot ::= 'x'");
+
+    int rc = Main.run(new String[]{
+      inputDir + "/Grammar.bnf", "--parser-output", cliOut.getAbsolutePath()});
+    assertEquals(0, rc);
+    assertContains(stdErr(), "warning:");
+    assertContains(stdErr(), "parserOutputPath");
+    assertContains(stdErr(), "overrides");
+
+    File[] cliGenerated = cliOut.listFiles();
+    assertNotNull(cliGenerated);
+    assertTrue("CLI value should win on conflict", cliGenerated.length > 0);
+  }
+
+  public void testConflictFailsInStrictMode() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File cliOut = FileUtilRt.createTempDirectory("main-test-cli", null, true);
+    File grammarOut = FileUtilRt.createTempDirectory("main-test-gram", null, true);
+    String grammarPath = grammarOut.getAbsolutePath().replace("\\", "\\\\");
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parser-class=\"com.example.TestParser\"\n" +
+                         "  parserOutputPath=\"" + grammarPath + "\" }\nroot ::= 'x'");
+
+    int rc = Main.run(new String[]{
+      inputDir + "/Grammar.bnf", "--parser-output", cliOut.getAbsolutePath(), "--strict-paths"});
+    assertEquals(1, rc);
+    assertContains(stdErr(), "error:");
+    assertContains(stdErr(), "parserOutputPath");
+  }
+
+  public void testNonConflictingCliFlagPassesSilently() throws Exception {
+    // CLI sets parserOutputPath; grammar sets only psiOutputDir at a different dir.
+    // No conflict, no warning. Cascade derives etHolder from grammar's psi.
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File cliOut = FileUtilRt.createTempDirectory("main-test-cli", null, true);
+    File psiOut = FileUtilRt.createTempDirectory("main-test-psi", null, true);
+    String psiPath = psiOut.getAbsolutePath().replace("\\", "\\\\");
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parser-class=\"com.example.TestParser\"\n" +
+                         "  psiOutputDir=\"" + psiPath + "\" }\nroot ::= 'x'");
+
+    int rc = Main.run(new String[]{
+      inputDir + "/Grammar.bnf", "--parser-output", cliOut.getAbsolutePath()});
+    assertEquals(0, rc);
+    assertEquals("No conflict expected, got stderr: " + stdErr(), "", stdErr());
+  }
+
+  /**
+   * A grammar given by a relative path and a flag that names the same directory as the grammar's
+   * own {@code parserOutputPath} are not a conflict: both sides compare as absolute paths.
+   */
+  public void testRelativeGrammarPathAgreesWithEqualFlagInStrictMode() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = new File(inputDir, "gen");
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parserClass=\"com.example.TestParser\"\n" +
+                         "  parserOutputPath=\"gen\" }\nroot ::= 'x'");
+    Path relativeGrammar = Path.of("").toAbsolutePath().relativize(inputDir.toPath().toAbsolutePath()).resolve("Grammar.bnf");
+    assertFalse(relativeGrammar.isAbsolute());
+
+    int rc = Main.run(new String[]{
+      relativeGrammar.toString(), "--parser-output", output.getAbsolutePath(), "--strict-paths"});
+    assertFalse("No conflict expected, got stderr: " + stdErr(), stdErr().contains("parserOutputPath"));
+    assertEquals("stderr: " + stdErr(), 0, rc);
+    assertNotNull("Expected TestParser.java under " + output, findFile(output, "TestParser.java"));
+  }
+
+  /** The new form with no parser output, neither from a flag nor from the grammar, is a usage error. */
+  public void testNewFormWithoutParserOutputIsUsageError() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"),
+                         "{ parserClass=\"com.example.TestParser\" }\nroot ::= 'x'");
+
+    int rc = Main.run(new String[]{inputDir + "/Grammar.bnf"});
+    assertContains(stdErr(), "--parser-output");
+    assertContains(stdOut(), "Usage:");
+    assertFalse("Unexpected stack trace:\n" + stdErr(), stdErr().contains("Exception"));
+    assertEquals(1, rc);
+    assertNull("Nothing must be generated", findFile(inputDir, "TestParser.java"));
+  }
+
+  private static final String PSI_GRAMMAR = """
+    { parserClass="com.example.TestParser"
+      elementTypeHolderClass="com.example.TestTypes"
+      psiPackage="com.example.psi"
+      psiImplPackage="com.example.psi.impl"
+      %s }
+    root ::= item
+    item ::= 'x'
+    """;
+
+  /** psiOutputDir, relative to the grammar file's folder, routes the PSI and the IElementType holder in Java mode. */
+  public void testPsiOutputDirRoutesPsiRelativeToGrammar() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("psiOutputDir=\"psi\""));
+
+    assertEquals(0, Main.run(new String[]{inputDir + "/Grammar.bnf", "--parser-output", output.getAbsolutePath()}));
+    File psiDir = new File(inputDir, "psi");
+    assertNotNull("Expected TestParser.java under " + output, findFile(output, "TestParser.java"));
+    assertNotNull("Expected Item.java under " + psiDir, findFile(psiDir, "Item.java"));
+    assertNotNull("Expected TestTypes.java under " + psiDir, findFile(psiDir, "TestTypes.java"));
+    assertNull("PSI must not go to the parser dir", findFile(output, "Item.java"));
+  }
+
+  /** The deprecated psiOutputPath is ignored by the CLI, with a warning that points to psiOutputDir. */
+  public void testPsiOutputPathIsIgnoredWithWarning() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("psiOutputPath=\"psi\""));
+
+    assertEquals(0, Main.run(new String[]{inputDir + "/Grammar.bnf", "--parser-output", output.getAbsolutePath()}));
+    assertContains(stdErr(), "psiOutputPath is deprecated");
+    assertContains(stdErr(), "psiOutputDir");
+    assertNotNull("Expected Item.java under " + output, findFile(output, "Item.java"));
+    assertNotNull("Expected TestTypes.java under " + output, findFile(output, "TestTypes.java"));
+    assertFalse("psiOutputPath must not create a PSI dir", new File(inputDir, "psi").exists());
+  }
+
+  /**
+   * Legacy form: {@code <output-dir>} receives every artifact, as on master, also when the grammar sets
+   * psiOutputDir. The Gradle Grammar-Kit plugin calls this form with its own target folder.
+   */
+  public void testLegacyOutputDirReceivesEveryOutput() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("psiOutputDir=\"psi\""));
+
+    assertEquals(0, Main.run(new String[]{output.getAbsolutePath(), inputDir + "/Grammar.bnf"}));
+    assertContains(stdErr(), "warning: psiOutputDir: CLI value '" + output.toPath().toAbsolutePath().normalize() + "' overrides grammar value");
+    assertNotNull("Expected TestParser.java under " + output, findFile(output, "TestParser.java"));
+    assertNotNull("Expected Item.java under " + output, findFile(output, "Item.java"));
+    assertNotNull("Expected TestTypes.java under " + output, findFile(output, "TestTypes.java"));
+    assertFalse("Nothing must go to the grammar's psiOutputDir", new File(inputDir, "psi").exists());
+  }
+
+  /** Legacy form: {@code <output-dir>} wins over a parserOutputPath set in the grammar, with the conflict warning of --parser-output. */
+  public void testLegacyOutputDirOverridesGrammarParserOutputPath() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("parserOutputPath=\"gen\""));
+
+    assertEquals(0, Main.run(new String[]{output.getAbsolutePath(), inputDir + "/Grammar.bnf"}));
+    assertContains(stdErr(), "warning: parserOutputPath: CLI value '" + output.toPath().toAbsolutePath().normalize() + "' overrides grammar value");
+    assertNotNull("Expected TestParser.java under " + output, findFile(output, "TestParser.java"));
+    assertNotNull("Expected Item.java under " + output, findFile(output, "Item.java"));
+    assertFalse("Nothing must go to the grammar's parserOutputPath", new File(inputDir, "gen").exists());
+  }
+
+  /** --input-path and --psi-input are repeatable: every occurrence adds a folder, in order. */
+  public void testInputFlagsAreRepeatable() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    Path a = new File(inputDir, "a").toPath().toAbsolutePath().normalize();
+    Path b = new File(inputDir, "b").toPath().toAbsolutePath().normalize();
+    CliArgs args = CliArgs.parse(new String[]{
+      inputDir + "/Grammar.bnf", "--input-path", a.toString(), "--psi-input", a.toString(), "--input-path", b.toString(),
+      "--psi-input", b.toString(), "--parser-output", inputDir.getPath()}, System.out, System.err);
+    assertEquals(List.of(a, b), args.paths().get(KnownAttribute.INPUT_PATH));
+    assertEquals(List.of(a, b), args.paths().get(KnownAttribute.PSI_INPUT_PATH));
+  }
+
+  /** The folders of a repeated input flag replace the grammar's input path as a whole, with one conflict warning. */
+  public void testRepeatedInputFlagOverridesGrammarInputPath() throws Exception {
+    File inputDir = FileUtilRt.createTempDirectory("main-test-in", null, true);
+    File output = FileUtilRt.createTempDirectory("main-test-out", null, true);
+    FileUtil.writeToFile(new File(inputDir, "Grammar.bnf"), PSI_GRAMMAR.formatted("psiInputPath=\"src\""));
+    Path a = new File(inputDir, "a").toPath().toAbsolutePath().normalize();
+    Path b = new File(inputDir, "b").toPath().toAbsolutePath().normalize();
+
+    assertEquals(0, Main.run(new String[]{inputDir + "/Grammar.bnf", "--parser-output", output.getAbsolutePath(),
+      "--psi-input", a.toString(), "--psi-input", b.toString()}));
+    assertContains(stdErr(), "warning: psiInputPath: CLI value '" + List.of(a, b) + "' overrides grammar value '" +
+                             inputDir.toPath().toAbsolutePath().normalize().resolve("src") + "'");
   }
 
   private String stdOut() { return capturedOut.toString(); }

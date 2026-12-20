@@ -62,6 +62,12 @@ public class BnfHighlightingTest extends BasePlatformTestCase {
   public void testAutoRecover() { doTest("r ::= m m ::= {recoverWhile=\"#auto\"}"); }
   public void testMetaRecover() { doTest("r ::= <<m recover>> meta m ::= {recoverWhile=\"<<param>>\"} recover ::= "); }
 
+  public void testDeprecatedPsiOutputPath() {
+    doTest("{ <warning descr=\"Deprecated attribute, use 'psiOutputDir' instead: 'psiOutputPath' is relative to the content root " +
+           "and ignored in Java mode, 'psiOutputDir' is relative to the grammar file's folder and works in both modes\">psiOutputPath</warning>=\"x\" " +
+           "psiOutputDir=\"y\" } r ::= ");
+  }
+
   public void testSuppressUnused() { doTest("r ::= \n//noinspection BnfUnusedRule\nA ::= B C B::= C::="); }
 
   private void doFileTest() {

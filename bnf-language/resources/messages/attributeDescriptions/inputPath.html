@@ -1,0 +1,41 @@
+<html>
+<body>
+The folder, or the list of folders, to look up the project classes named by the grammar in (such as
+<code>parserUtilClass</code>, <code>psiImplUtilClass</code>, <code>mixin</code>, <code>extends</code>,
+<code>stubClass</code>, <code>implements</code>), each resolved <b>relative to the BNF file's parent
+directory</b>. A list (<code>inputPath=["../java" "../../shared/src"]</code>) bounds the lookup to the
+union of its folders; a single string is a list of one folder. <b>When unset, it is the BNF file's own
+folder</b>, not the whole project: the lookup stays bounded so a generator that reads sources does not
+have to parse the whole project. The IDE's <code>PsiHelper</code> class lookups and the generator see
+only project classes under these folders; a class outside them is not seen, so the PSI methods,
+constructors or stub type it provides are not generated. Library classes (the IntelliJ SDK, jars) are
+always seen: the input path bounds the project sources only. The <b>Class outside the input path</b>
+inspection reports such a <code>mixin</code>, <code>extends</code>, <code>stubClass</code>,
+<code>implements</code> or <code>psiImplUtilClass</code> class with a quick fix that adds its source
+root to the list, and IDE generation prints a warning. Has no effect on headless / classloader-based
+resolution (<code>AsmHelper</code>, <code>ReflectionHelper</code>).
+<p>Include the folder of previously generated PSI too when the grammar refers to it (for example the
+module folder that holds both <code>src</code> and <code>gen</code>).</p>
+
+<p>For PSI-side overrides (<code>psiImplUtilClass</code>, per-rule <code>mixin</code>,
+<code>extends</code>, <code>stubClass</code> and <code>implements</code>) see <code>psiInputPath</code>.</p>
+
+<h2>Examples:</h2>
+<pre><code>
+  {
+    //Given that BNF file is located at "path/to/project/someModule/src/main/grammars/grammar.bnf"
+    //All FQN inputs are resolved within "path/to/project/someModule/src/main/java"
+    inputPath="../java"
+  }
+  {
+    //Classes from two source roots: the module's own and a shared one
+    inputPath=["../java" "../../../../shared/src/main/java"]
+  }
+</code></pre>
+
+<p><b>CLI override:</b> the headless generator accepts <code>--input-path &lt;path&gt;</code>, repeatable
+to name several folders. When the CLI folders differ from the attribute's, the CLI folders win as a
+whole and a warning is printed. Pass <code>--strict-paths</code> to make such conflicts fatal.</p>
+
+</body>
+</html>

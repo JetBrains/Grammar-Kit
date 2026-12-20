@@ -13,11 +13,11 @@
   psiPackage="org.intellij.jflex.psi"
   psiImplPackage="org.intellij.jflex.psi.impl"
   psiImplUtilClass="org.intellij.jflex.psi.impl.JFlexPsiImplUtil"
+  inputPath=".."
 
   elementTypeHolderClass="org.intellij.jflex.psi.JFlexTypes"
   syntaxElementTypeHolderClass="org.intellij.jflex.JFlexTypes"
   syntaxParserUtilObject="org.intellij.jflex.parser.JFlexParserUtil"
-  psiOutputPath="grammar-kit/psi"
 
   elementTypePrefix="FLEX_"
   elementTypeClass="org.intellij.jflex.psi.JFlexCompositeElementType"

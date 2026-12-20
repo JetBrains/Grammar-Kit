@@ -18,6 +18,7 @@ import com.intellij.util.Function;
 import com.intellij.util.ObjectUtils;
 import com.intellij.util.SmartList;
 import com.intellij.util.containers.*;
+import org.intellij.grammar.BnfPathsResolution;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.analysis.BnfFirstNextAnalyzer;
 import org.intellij.grammar.generator.NodeCalls.*;
@@ -53,6 +54,7 @@ import static org.intellij.grammar.generator.RuleGraphHelper.*;
 import static org.intellij.grammar.generator.RuleGraphHelper.Cardinality.*;
 import static org.intellij.grammar.generator.java.JavaNames.getRawClassName;
 import static org.intellij.grammar.psi.BnfAst.*;
+import static org.intellij.grammar.psi.BnfAttributes.findAttribute;
 import static org.intellij.grammar.psi.BnfAttributes.getAttribute;
 import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 import static org.intellij.grammar.psi.BnfRules.getEffectiveSuperRule;
@@ -61,8 +63,19 @@ import static org.intellij.grammar.psi.BnfTypes.*;
 
 
 /**
- * @author gregory
- * Date 16.07.11 10:41
+ * {@link Generator} implementation that emits Java sources: the parser, the element-type holder,
+ * PSI interfaces and impls, and (when enabled) a visitor.
+ * <p>
+ * {@link #generate()} runs the full pipeline; {@link #generatePsiOnly()} is invoked by
+ * {@link KotlinParserGenerator} so the Kotlin parser can reuse Java PSI emission while owning
+ * parser generation itself. {@link #replaceSimpleTokes(Map)} exists for the same flow: simple
+ * tokens discovered during Kotlin parser generation must be propagated here before PSI emission
+ * so that element types line up.
+ * <p>
+ * Beyond plain emission this class drives Java-specific shape decisions: stub class resolution
+ * via {@link JavaHelper}, real super-class chains for PSI impls (taking {@code mixin} and
+ * stub-aware {@code extends} into account), expression-rule handling through
+ * {@link ExpressionHelper}, and PSI method synthesis through {@link RuleMethodsHelper}.
  */
 public final class JavaParserGenerator extends Generator {
   public static final Logger LOG = Logger.getInstance(JavaParserGenerator.class);
@@ -85,10 +98,19 @@ public final class JavaParserGenerator extends Generator {
 
   public JavaParserGenerator(@NotNull BnfFile psiFile,
                              @NotNull String sourcePath,
-                             @NotNull String outputPath,
                              @NotNull String packagePrefix,
-                             @NotNull OutputOpener outputOpener) {
-    super(psiFile, sourcePath, outputPath, packagePrefix, "java", outputOpener, new JavaNameRenderer());
+                             @NotNull OutputOpener outputOpener,
+                             @NotNull BnfPathsResolution paths) {
+    this(psiFile, sourcePath, dir -> packagePrefix, outputOpener, paths);
+  }
+
+  /** @param packagePrefixes the package prefix of each output folder, by the folder path */
+  public JavaParserGenerator(@NotNull BnfFile psiFile,
+                             @NotNull String sourcePath,
+                             @NotNull java.util.function.Function<? super String, String> packagePrefixes,
+                             @NotNull OutputOpener outputOpener,
+                             @NotNull BnfPathsResolution paths) {
+    super(psiFile, sourcePath, packagePrefixes, "java", outputOpener, new JavaNameRenderer(), paths);
 
     myPsiInterfaceFormat = NameFormat.forPsiClass(myFile);
     myImplClassFormat = NameFormat.forPsiImplClass(myFile);
@@ -127,6 +149,7 @@ public final class JavaParserGenerator extends Generator {
     calcAbstractRules();
   }
 
+  /** Marks rules that are reused as another rule's {@code elementType}, so they keep an element-type entry even when {@code fake}. */
   private void calcFakeRulesWithType() {
     for (BnfRule rule : myFile.getRules()) {
       BnfRule r = myFile.getRule(getAttribute(rule, KnownAttribute.ELEMENT_TYPE));
@@ -135,6 +158,11 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
+  /**
+   * Resolves each rule's effective stub class: an explicit {@code stubClass}, a stub inherited
+   * from the effective super-rule, or the type argument of a stub-aware base class on the
+   * {@code mixin}/{@code extends} chain. Stores the result in {@link RuleInfo#realStubClass}.
+   */
   private void calcRulesStubNames() {
     for (BnfRule rule : myFile.getRules()) {
       RuleInfo info = ruleInfo(rule);
@@ -149,9 +177,10 @@ public final class JavaParserGenerator extends Generator {
                               ruleInfo(topSuper).intfClass;
       String implSuper = StringUtil.notNullize(info.mixin, superRuleClass);
       String implSuperRaw = getRawClassName(implSuper);
+      JavaHelper hierarchyHelper = helperFor(rule, KnownAttribute.MIXIN);
       String stubName =
         StringUtil.isNotEmpty(stubClass) ? stubClass :
-        implSuper.indexOf("<") < implSuper.indexOf(">") && !myJavaHelper.findClassMethods(implSuperRaw, JavaHelper.MethodType.INSTANCE, "getParentByStub", 0).isEmpty() ?
+        implSuper.indexOf("<") < implSuper.indexOf(">") && !hierarchyHelper.findClassMethods(implSuperRaw, JavaHelper.MethodType.INSTANCE, "getParentByStub", 0).isEmpty() ?
         implSuper.substring(implSuper.indexOf("<") + 1, implSuper.indexOf(">")) : null;
       if (StringUtil.isNotEmpty(stubName)) {
         info.realStubClass = stubClass;
@@ -159,6 +188,12 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
+  /**
+   * Computes each PSI rule's {@code realSuperClass} (used for the {@code extends} clause of the
+   * generated impl) and {@code mixedAST} flag, walking the rule super-chain in post-order so a
+   * super's resolved values are visible to its descendants. Honors {@code mixin} overrides and
+   * substitutes the resolved stub type into stub-parameterized base classes.
+   */
   private void calcRealSuperClasses(Map<String, BnfRule> sortedPsiRules) {
     Map<BnfRule, BnfRule> supers = new HashMap<>();
     for (BnfRule rule : sortedPsiRules.values()) {
@@ -182,9 +217,10 @@ public final class JavaParserGenerator extends Generator {
         superRuleClass.contains("?") ? superRuleClass.replaceAll("\\?", stubName) : superRuleClass;
       // mixin attribute overrides "extends":
       info.realSuperClass = StringUtil.notNullize(info.mixin, adjustedSuperRuleClass);
+      JavaHelper hierarchyHelper = helperFor(rule, KnownAttribute.MIXIN);
       info.mixedAST = topInfo != null ? topInfo.mixedAST : JBIterable.of(superRuleClass, info.realSuperClass)
         .map(JavaNames::getRawClassName)
-        .flatMap(s -> JBTreeTraverser.<String>from(o -> JBIterable.of(myJavaHelper.getSuperClassName(o))).withRoot(s).unique())
+        .flatMap(s -> JBTreeTraverser.<String>from(o -> JBIterable.of(hierarchyHelper.getSuperClassName(o))).withRoot(s).unique())
         .find(JavaBnfConstants.COMPOSITE_PSI_ELEMENT_CLASS::equals) != null;
     }
   }
@@ -197,13 +233,23 @@ public final class JavaParserGenerator extends Generator {
     generatePsiOnly();
   }
   
-  //Because some of the simple tokens are added during parser generation, 
-  // we use this function to pass missing tokens from KotlinParserGenerator to JavaParserGenerator
+  /**
+   * Replaces this generator's simple-token map with {@code simpleTypes}.
+   * <p>
+   * Called by {@link KotlinParserGenerator#generate()} so that simple tokens it discovered during
+   * parser generation are visible here before {@link #generatePsiOnly()} emits the element-type
+   * holder and PSI.
+   */
   public void replaceSimpleTokes(Map<String, String> simpleTypes) {
     mySimpleTokens.clear();
     mySimpleTokens.putAll(simpleTypes);
   }
   
+  /**
+   * Emits everything except the parser: the element-type holder, an optional Syntax-API element
+   * type converter, and (when {@link GenOptions#generatePsi}) PSI interfaces, impls, and visitor.
+   * Invoked directly by {@link KotlinParserGenerator}, which owns its own parser generation.
+   */
   public void generatePsiOnly() throws IOException {
     Map<String, BnfRule> sortedCompositeTypes = new TreeMap<>();
     Map<String, BnfRule> sortedPsiRules = new TreeMap<>();
@@ -224,7 +270,7 @@ public final class JavaParserGenerator extends Generator {
       calcRealSuperClasses(sortedPsiRules);
     }
     if (myGrammarRoot != null && (G.generateTokenTypes || G.generateElementTypes || G.generatePsi && G.generatePsiFactory)) {
-      openOutput(myPsiElementTypeHolderClass);
+      openOutput(myPsiElementTypeHolderClass, myPaths.pathString(KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH));
       try {
         generateElementTypesHolder(myPsiElementTypeHolderClass,
                                    sortedCompositeTypes,
@@ -237,7 +283,7 @@ public final class JavaParserGenerator extends Generator {
     }
     if (G.parserApi == GenOptions.ParserApi.Syntax) {
       var converterClass = getRootAttribute(myFile, KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_CLASS);
-      openOutput(converterClass);
+      openOutput(converterClass, myPaths.pathString(KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH));
       try {
         generateElementTypesConverter(converterClass,
                                       myParserTypeHolderClass,
@@ -253,14 +299,22 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
-  private void checkClassAvailability(@Nullable String className) {
+  /** Warns when {@code className} is configured but not resolvable on the classpath. */
+  private void checkClassAvailability(@Nullable String className, @NotNull KnownAttribute<?> attribute) {
     if (StringUtil.isEmpty(className)) return;
-    if (myJavaHelper.findClass(className) == null) {
+    if (helperFor(null, attribute).findClass(className) == null) {
       String tail = StringUtil.isEmpty("PSI method signatures will not be detected") ? "" : " (PSI method signatures will not be detected)";
       addWarning(className + " class not found" + tail);
     }
   }
 
+  /**
+   * Emits the PSI visitor class. Each rule gets a {@code visit<Rule>} method that delegates to
+   * its first declared super-interface; remaining supers are listed as commented-out alternatives.
+   * Non-public super-interfaces are replaced with the configured base interface. When
+   * {@link GenOptions#visitorValue} is set, methods carry that type parameter and {@code return}
+   * the delegate result.
+   */
   private void generateVisitor(String psiClass, Map<String, BnfRule> sortedRules) {
     String superIntf = ObjectUtils.notNull(ContainerUtil.getFirstItem(getRootAttribute(myFile, KnownAttribute.IMPLEMENTS)),
                                            KnownAttribute.IMPLEMENTS.getDefaultValue().get(0)).second;
@@ -273,10 +327,11 @@ public final class JavaParserGenerator extends Generator {
       // ensure only public supers are exposed, replace non-public with default super-intf for simplicity
       Map<String, String> replacements = new HashMap<>();
       Set<String> visited = new HashSet<>();
+      JavaHelper implementsHelper = helperFor(null, KnownAttribute.IMPLEMENTS);
       for (String s : supers.values()) {
         if (!visited.add(s)) continue;
-        NavigatablePsiElement aClass = myJavaHelper.findClass(s);
-        if (aClass != null && !myJavaHelper.isPublic(aClass)) {
+        NavigatablePsiElement aClass = implementsHelper.findClass(s);
+        if (aClass != null && !implementsHelper.isPublic(aClass)) {
           replacements.put(s, superIntf);
         }
       }
@@ -341,6 +396,11 @@ public final class JavaParserGenerator extends Generator {
     out("}");
   }
 
+  /**
+   * Emits the file header, package declaration, imports, optional annotations and the class/
+   * interface declaration line for {@code className}. Installs a fresh {@link JavaNameShortener}
+   * so subsequent {@link #shorten(String)} calls produce import-aware short names.
+   */
   private void generateClassHeader(String className, Set<String> imports, String annos, TypeKind typeKind, String... supers) {
     generateFileHeader(className);
     String packageName = StringUtil.getPackageName(className);
@@ -387,7 +447,7 @@ public final class JavaParserGenerator extends Generator {
   public void generateParser() throws IOException {
     Map<String, Set<RuleInfo>> classified = ContainerUtil.classify(myRuleInfos.values().iterator(), o -> o.parserClass);
     for (String className : ContainerUtil.sorted(classified.keySet())) {
-      openOutput(className);
+      openOutput(className, myPaths.pathString(KnownAttribute.PARSER_OUTPUT_PATH));
       try {
         generateParser(className, map(classified.get(className), it -> it.name));
       }
@@ -397,6 +457,11 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
+  /**
+   * Emits one parser source file: imports, class header, the root-parser scaffolding (only for
+   * the grammar root parser), the per-rule parse methods, expression-rule roots, and finally the
+   * shared {@code Parser} lambda fields and meta-method fields collected during emission.
+   */
   public void generateParser(String parserClass, Collection<String> ownRuleNames) {
     List<String> parserImports = getRootAttribute(myFile, KnownAttribute.PARSER_IMPORTS).asStrings();
     boolean rootParser = parserClass.equals(myGrammarRootParser);
@@ -461,6 +526,10 @@ public final class JavaParserGenerator extends Generator {
     out("}");
   }
 
+  /**
+   * Emits the {@code static final Parser} fields collected in {@link #myParserLambdas},
+   * de-duplicating identical bodies so equal lambdas share a single field reference.
+   */
   private void generateParserLambdas(@NotNull String parserClass) {
     Map<String, String> reversedLambdas = new HashMap<>();
     take(myParserLambdas).forEach((name, body) -> {
@@ -475,6 +544,7 @@ public final class JavaParserGenerator extends Generator {
     });
   }
 
+  /** Renders {@code body} as a {@code Parser} instance — a Java 7+ lambda or, for {@code javaVersion <= 6}, an anonymous class. */
   private @NotNull String generateParserInstance(@NotNull String body) {
     return G.javaVersion > 6
            ? format("(%s, %s) -> %s", N.builder, N.level, body)
@@ -482,11 +552,17 @@ public final class JavaParserGenerator extends Generator {
                     shorten(JavaBnfConstants.PSI_BUILDER_CLASS), N.builder, N.level, body);
   }
 
+  /** Emits cached static {@code Parser} fields for parameter-free meta-method calls collected in {@link #myMetaMethodFields}. */
   private void generateMetaMethodFields() {
     String parserClassShortName = "Parser";
     take(myMetaMethodFields).forEach((field, call) -> out(String.format("private static final %s %s = %s;", parserClassShortName, field, call)));
   }
 
+  /**
+   * Emits the root parser body: {@code parse}/{@code parseLight} entry points, the
+   * {@code parse_root_} dispatcher (with extra-root branches for rules marked
+   * {@code extraRoot=true}), and the static {@code EXTENDS_SETS_} array.
+   */
   private void generateRootParserContent() {
     BnfRule rootRule = myFile.getRule(myGrammarRoot);
     List<BnfRule> extraRoots = new ArrayList<>();
@@ -586,6 +662,15 @@ public final class JavaParserGenerator extends Generator {
     // @formatter:on
   }
 
+  /**
+   * Emits the parser method body for {@code rule}'s expression. Handles all the generation
+   * concerns: meta-method wrapping, single-token shortcut returns, FIRST-set guards, section
+   * enter/exit with the right modifier flags ({@code _LEFT_}, {@code _COLLAPSE_}, {@code _AND_},
+   * {@code _NOT_}, {@code _UPPER_}), pin-on-success tracking for sequences, choice/sequence/
+   * optional/zero-or-more/one-or-more/and-not dispatch, hooks, and {@code recoverWhile} (with
+   * automatic, meta-parameterized, and explicit predicate variants). Recursively generates child
+   * helper methods after the main body.
+   */
   @SuppressWarnings("DuplicatedCode")
   @Override
   void generateNode(BnfRule rule, BnfExpression initialNode, String funcName, Set<BnfExpression> visited) {
@@ -814,6 +899,7 @@ public final class JavaParserGenerator extends Generator {
     generateNodeChildren(rule, funcName, children, visited);
   }
 
+  /** Java rendering of {@code !nextTokenIsFast(builder, t1, t2, ...)} for the auto-recovery predicate. */
   @Override
   public StringBuilder generateAutoRecoveryCall(List<String> tokenTypes){
     StringBuilder sb = new StringBuilder(format("!nextTokenIsFast(%s, ", N.builder));
@@ -822,6 +908,12 @@ public final class JavaParserGenerator extends Generator {
     return sb;
   }
 
+  /**
+   * Emits the inline FIRST-set check, grouped by {@link ConsumeType} so each group becomes one
+   * {@code nextTokenIs*(...)} call AND-ed together. Skipped when the FIRST set contains
+   * "matches any/eof", a sub-rule, or anything that doesn't reduce to a token element type, or
+   * when the set is larger than {@link GenOptions#generateFirstCheck}.
+   */
   @SuppressWarnings("DuplicatedCode")
   @Override
   public String generateFirstCheck(@NotNull BnfRule rule, String frameName, boolean skipIfOne) {
@@ -904,6 +996,14 @@ public final class JavaParserGenerator extends Generator {
     return new ConsumeTokenChoiceCall(consumeType, tokenSetName, N.builder);
   }
 
+  /**
+   * Java implementation of {@link Generator#generateNodeCall}: tokens become
+   * {@code consumeToken*}, sub-rules become method calls (cross-class qualified when needed),
+   * expression rules become {@code ExpressionMethodCall} with the priority offset,
+   * external rules go through {@link #generateExternalCall}, and meta-parameter references
+   * become {@code MetaParameterCall}. Falls through to a plain method call to {@code nextName}
+   * for "everything else".
+   */
   @Override
   @NotNull
   NodeCall generateNodeCall(@NotNull BnfRule rule,
@@ -1011,11 +1111,13 @@ public final class JavaParserGenerator extends Generator {
   }
 
 
+  /** Builds a {@code consumeToken(builder, ELEMENT_TYPE)} call and records {@code tokenName} as used in the grammar. */
   private @NotNull NodeCall generateConsumeToken(@NotNull ConsumeType consumeType, @NotNull String tokenName) {
     myTokensUsedInGrammar.add(tokenName);
     return new ConsumeTokenCall(consumeType, getElementType(tokenName), N.builder);
   }
 
+  /** Builds a {@code consumeToken(builder, "literal")} call for tokens given by their literal text rather than name. */
   private static @NotNull NodeCall generateConsumeTextToken(@NotNull ConsumeType consumeType,
                                                             @NotNull String tokenText,
                                                             @NotNull String stateHolder) {
@@ -1024,6 +1126,12 @@ public final class JavaParserGenerator extends Generator {
 
   /*ElementTypes******************************************************************/
 
+  /**
+   * Emits the element-type holder interface: composite element-type fields, token-type fields,
+   * the {@link #generateTokenSets() token sets} block, and (when generating PSI) optional
+   * {@code Classes} (element-type → impl class) and {@code Factory} (element-type → impl
+   * instantiation) inner classes.
+   */
   private void generateElementTypesHolder(String className,
                                           Map<String, BnfRule> sortedCompositeTypes,
                                           String tokenTypeFactory,
@@ -1197,6 +1305,7 @@ public final class JavaParserGenerator extends Generator {
     out("}");
   }
 
+  /** Emits the {@code TokenSets} inner interface holding the {@code TokenSet} constants registered via {@link #generateTokenChoiceCall}. */
   private void generateTokenSets() {
     if (myChoiceTokenSets.isEmpty()) {
       return;
@@ -1213,12 +1322,30 @@ public final class JavaParserGenerator extends Generator {
   }
 
   /*PSI******************************************************************/
+  /** Emits the PSI interface and impl for each rule, plus the visitor when one is configured. */
   private void generatePsi(Map<String, BnfRule> sortedPsiRules) throws IOException {
-    checkClassAvailability(myPsiImplUtilClass);
+    // a class outside the input path is reported as such, not as a class that does not exist
+    if (!checkInputScope(myPsiImplUtilClass, KnownAttribute.PSI_IMPL_UTIL_CLASS)) {
+      checkClassAvailability(myPsiImplUtilClass, KnownAttribute.PSI_IMPL_UTIL_CLASS);
+    }
+    for (BnfRule rule : sortedPsiRules.values()) {
+      checkInputScope(getAttribute(rule, KnownAttribute.MIXIN), KnownAttribute.MIXIN);
+      checkInputScope(getAttribute(rule, KnownAttribute.STUB_CLASS), KnownAttribute.STUB_CLASS);
+      // extends and implements have defaults (ASTWrapperPsiElement, PsiElement): check only the classes the grammar names
+      if (findAttribute(rule, KnownAttribute.EXTENDS) != null) {
+        checkInputScope(getAttribute(rule, KnownAttribute.EXTENDS), KnownAttribute.EXTENDS);
+      }
+      if (findAttribute(rule, KnownAttribute.IMPLEMENTS) != null) {
+        for (String implemented : getAttribute(rule, KnownAttribute.IMPLEMENTS).asStrings()) {
+          checkInputScope(implemented, KnownAttribute.IMPLEMENTS);
+        }
+      }
+    }
     myRulesMethodsHelper.buildMaps(sortedPsiRules.values());
+    String psiOutput = myPaths.pathString(KnownAttribute.PSI_OUTPUT_DIR);
     for (BnfRule rule : sortedPsiRules.values()) {
       RuleInfo info = ruleInfo(rule);
-      openOutput(info.intfClass);
+      openOutput(info.intfClass, psiOutput);
       try {
         generatePsiIntf(rule, info);
       }
@@ -1228,7 +1355,7 @@ public final class JavaParserGenerator extends Generator {
     }
     for (BnfRule rule : sortedPsiRules.values()) {
       RuleInfo info = ruleInfo(rule);
-      openOutput(info.implClass);
+      openOutput(info.implClass, psiOutput);
       try {
         generatePsiImpl(rule, info);
       }
@@ -1237,7 +1364,7 @@ public final class JavaParserGenerator extends Generator {
       }
     }
     if (myVisitorClassName != null && myGrammarRoot != null) {
-      openOutput(myVisitorClassName);
+      openOutput(myVisitorClassName, psiOutput);
       try {
         generateVisitor(myVisitorClassName, sortedPsiRules);
       }
@@ -1248,6 +1375,7 @@ public final class JavaParserGenerator extends Generator {
   }
 
 
+  /** Emits the public PSI interface for {@code rule}: super-interfaces (with stub-aware additions) and rule accessor signatures. */
   private void generatePsiIntf(BnfRule rule, RuleInfo info) {
     String psiClass = info.intfClass;
     String stubClass = info.stub;
@@ -1269,6 +1397,12 @@ public final class JavaParserGenerator extends Generator {
     out("}");
   }
 
+  /**
+   * Emits the PSI impl class for {@code rule}: extends/implements clause from
+   * {@link RuleInfo#realSuperClass}, constructors that mirror those of the (eventual) base
+   * class, optional {@code accept(Visitor)} dispatch, and rule accessor implementations.
+   * Detects and warns on cyclic {@code mixin}/{@code extends} chains.
+   */
   private void generatePsiImpl(@NotNull BnfRule rule, @NotNull RuleInfo info) {
     String psiClass = info.implClass;
     String superInterface = info.intfClass;
@@ -1307,6 +1441,7 @@ public final class JavaParserGenerator extends Generator {
     List<NavigatablePsiElement> constructors = Collections.emptyList();
     BnfRule topSuperRule = null;
     String topSuperClass = null;
+    JavaHelper hierarchyHelper = helperFor(rule, KnownAttribute.MIXIN);
     for (BnfRule next = rule; next != null && next != topSuperRule; ) {
       if (!visited.add(next)) {
         addWarning(rule.getName() + " employs cyclic inheritance");
@@ -1318,7 +1453,7 @@ public final class JavaParserGenerator extends Generator {
       next = getEffectiveSuperRule(myFile, next);
       if (next != null && next != topSuperRule && getAttribute(topSuperRule, KnownAttribute.MIXIN) == null) continue;
       topSuperClass = getRawClassName(superClass);
-      constructors = myJavaHelper.findClassMethods(topSuperClass, JavaHelper.MethodType.CONSTRUCTOR, "*", -1);
+      constructors = hierarchyHelper.findClassMethods(topSuperClass, JavaHelper.MethodType.CONSTRUCTOR, "*", -1);
       if (!constructors.isEmpty()) break;
     }
     if (!G.generateFQN) {
@@ -1376,8 +1511,8 @@ public final class JavaParserGenerator extends Generator {
       boolean addOverride = topSuperRule != rule && info.mixin == null;
       if (!addOverride && topSuperClass != null) {
         main:
-        for (String curClass = topSuperClass; curClass != null; curClass = myJavaHelper.getSuperClassName(curClass)) {
-          for (NavigatablePsiElement m : myJavaHelper.findClassMethods(
+        for (String curClass = topSuperClass; curClass != null; curClass = hierarchyHelper.getSuperClassName(curClass)) {
+          for (NavigatablePsiElement m : hierarchyHelper.findClassMethods(
             curClass, JavaHelper.MethodType.INSTANCE, "accept", 1, myVisitorClassName)) {
             String paramType = myJavaHelper.getMethodTypes(m).get(1);
             if (getRawClassName(paramType).endsWith(StringUtil.getShortName(myVisitorClassName))) {
@@ -1409,6 +1544,7 @@ public final class JavaParserGenerator extends Generator {
     out("}");
   }
 
+  /** Emits accessor and util methods for {@code rule}'s PSI interface ({@code intf=true}) or impl ({@code intf=false}). */
   private void generatePsiClassMethods(BnfRule rule, RuleInfo info, boolean intf) {
     Set<String> visited = new TreeSet<>();
     boolean mixedAST = info.mixedAST;
@@ -1422,13 +1558,13 @@ public final class JavaParserGenerator extends Generator {
           if (intf) {
             String mixinClass = getAttribute(rule, KnownAttribute.MIXIN);
             List<NavigatablePsiElement> methods =
-              myJavaHelper.findClassMethods(mixinClass, JavaHelper.MethodType.INSTANCE, methodInfo.name, -1);
+              helperFor(rule, KnownAttribute.MIXIN).findClassMethods(mixinClass, JavaHelper.MethodType.INSTANCE, methodInfo.name, -1);
             for (NavigatablePsiElement method : methods) {
               generateUtilMethod(methodInfo.name, method, true, false, visited);
               found = true;
             }
           }
-          List<NavigatablePsiElement> methods = myJavaHelper.findRuleImplMethods(myPsiImplUtilClass, methodInfo.name, rule);
+          List<NavigatablePsiElement> methods = helperFor(null, KnownAttribute.PSI_IMPL_UTIL_CLASS).findRuleImplMethods(myPsiImplUtilClass, methodInfo.name, rule);
           for (NavigatablePsiElement method : methods) {
             generateUtilMethod(methodInfo.name, method, intf, true, visited);
             found = true;
@@ -1450,6 +1586,7 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
+  /** Collects every type name that {@code rule}'s generated PSI accessors and mixin/util methods reference, so callers can build the import list. */
   public Collection<String> getRuleMethodTypesToImport(BnfRule rule) {
     Set<String> result = new TreeSet<>();
 
@@ -1477,8 +1614,8 @@ public final class JavaParserGenerator extends Generator {
       if (methodInfo.type != RuleMethodsHelper.MethodType.MIXIN) continue;
 
       List<NavigatablePsiElement> mixinMethods =
-        myJavaHelper.findClassMethods(mixinClass, JavaHelper.MethodType.INSTANCE, methodInfo.name, -1);
-      List<NavigatablePsiElement> implMethods = myJavaHelper.findRuleImplMethods(myPsiImplUtilClass, methodInfo.name, rule);
+        helperFor(rule, KnownAttribute.MIXIN).findClassMethods(mixinClass, JavaHelper.MethodType.INSTANCE, methodInfo.name, -1);
+      List<NavigatablePsiElement> implMethods = helperFor(null, KnownAttribute.PSI_IMPL_UTIL_CLASS).findRuleImplMethods(myPsiImplUtilClass, methodInfo.name, rule);
 
       collectMethodTypesToImport(mixinMethods, false, false, result);
       collectMethodTypesToImport(implMethods, true, false, result);
@@ -1486,6 +1623,11 @@ public final class JavaParserGenerator extends Generator {
     return result;
   }
 
+  /**
+   * Adds every reachable type name from {@code methods} (return type, generics, parameter types,
+   * exceptions) to {@code result}. {@code isInPsiUtil} skips the first PSI-util parameter pair
+   * since it represents the {@code this} target, not a real parameter.
+   */
   private void collectMethodTypesToImport(@NotNull List<NavigatablePsiElement> methods,
                                           boolean isInPsiUtil,
                                           boolean isConstructor,
@@ -1519,6 +1661,7 @@ public final class JavaParserGenerator extends Generator {
   }
 
 
+  /** Emits a single rule- or token-accessor method (e.g. {@code getFoo()}, {@code getFooList()}) for the PSI interface or impl. */
   private void generatePsiAccessor(BnfRule rule, RuleMethodsHelper.MethodInfo methodInfo, boolean intf, boolean mixedAST) {
     Cardinality type = methodInfo.cardinality;
     boolean isToken = methodInfo.rule == null;
@@ -1552,6 +1695,11 @@ public final class JavaParserGenerator extends Generator {
     newLine();
   }
 
+  /**
+   * Renders the body of a PSI accessor — a {@code findChildByType}, {@code findChildByClass},
+   * {@code PsiTreeUtil.getChildOfType} or stub-aware variant — depending on cardinality, whether
+   * the rule has stubs, whether the AST is mixed, and the legacy/no-stubs fallback.
+   */
   private String generatePsiAccessorImplCall(@NotNull BnfRule rule, @NotNull RuleMethodsHelper.MethodInfo methodInfo, boolean mixedAST) {
     boolean isToken = methodInfo.rule == null;
 
@@ -1589,6 +1737,7 @@ public final class JavaParserGenerator extends Generator {
     return required && !mixedAST ? "notNullChild(" + result + ")" : result;
   }
 
+  /** Return type of an accessor for {@code rule} — its first {@code implements} entry for external rules, its PSI interface otherwise. */
   private @NotNull String getAccessorType(@NotNull BnfRule rule) {
     if (BnfRules.isExternal(rule)) {
       Pair<String, String> first = ContainerUtil.getFirstItem(getAttribute(rule, KnownAttribute.IMPLEMENTS));
@@ -1599,6 +1748,11 @@ public final class JavaParserGenerator extends Generator {
     }
   }
 
+  /**
+   * Walks a slash-separated path of accessor names ({@code "foo/bar[0]/baz"}) starting at
+   * {@code startRule}, yielding the resolved {@link RuleMethodsHelper.MethodInfo} for each step
+   * (or the path element string for empty/index segments, or {@code null} when resolution fails).
+   */
   private JBIterable<?> resolveUserPsiPathMethods(BnfRule startRule,
                                                   String[] splitPath) {
     BnfRule[] targetRule = {startRule};
@@ -1615,6 +1769,12 @@ public final class JavaParserGenerator extends Generator {
     });
   }
 
+  /**
+   * Emits a user-defined accessor whose body chains through a {@code methods} attribute path
+   * (e.g. {@code "foo/bar[last]"}). Reports a warning per attribute on the first invalid path
+   * step (unknown rule, index on a non-list, missing index on a list, suppressed accessor, …)
+   * and aborts emission of that accessor.
+   */
   private void generateUserPsiAccessors(BnfRule startRule, RuleMethodsHelper.MethodInfo methodInfo, boolean intf, boolean mixedAST) {
     StringBuilder sb = new StringBuilder();
     BnfRule targetRule = startRule;
@@ -1762,6 +1922,11 @@ public final class JavaParserGenerator extends Generator {
     newLine();
   }
 
+  /**
+   * Emits a method that delegates to a mixin or {@code psiImplUtil} static helper, mirroring its
+   * signature, generics, annotations, and exceptions. {@code isInPsiUtil=true} drops the first
+   * helper parameter (the {@code this} target) when forwarding the call.
+   */
   private void generateUtilMethod(String methodName,
                                   NavigatablePsiElement method,
                                   boolean intf,
@@ -1812,6 +1977,12 @@ public final class JavaParserGenerator extends Generator {
   }
 
   /*Syntax******************************************************************/
+  /**
+   * Emits the Syntax-API element-type converter class — a registry mapping each generated
+   * Syntax {@code KtElementType} (and, when token types are generated, each token element type)
+   * to its legacy {@code IElementType} counterpart. Used only when {@link GenOptions.ParserApi} is
+   * {@code Syntax}.
+   */
   private void generateElementTypesConverter(String elementTypesConverter,
                                              String typeHolderClass,
                                              String syntaxElementTypeHolderClass,

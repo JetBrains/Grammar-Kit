@@ -1,0 +1,32 @@
+<html>
+<body>
+The source root, or the list of source roots, that holds the user-authored PSI-side classes referenced
+by <code>psiImplUtilClass</code>, per-rule <code>mixin</code>, <code>extends</code>,
+<code>stubClass</code> and <code>implements</code>, each resolved <b>relative to the BNF file's parent
+directory</b>. When set, narrows the IDE's <code>PsiHelper.findClass</code> scope for those attributes
+to the union of the named directories; library classes stay visible. A single string is a list of one
+folder. Falls back to every folder of <code>inputPath</code> when unset, which itself defaults to the
+BNF file's folder. Has no effect on headless / classloader-based resolution (<code>AsmHelper</code>,
+<code>ReflectionHelper</code>).
+
+<p>One knob covers them all because <code>psiImplUtilClass</code>, <code>mixin</code> targets, base
+classes and <code>implements</code> interfaces typically live together; list several source roots
+when they do not.</p>
+
+<h2>Examples:</h2>
+<pre><code>
+  {
+    //BNF at "path/to/project/grammars/grammar.bnf" -> mixin / extends / implements / psiImplUtilClass
+    //classes resolved against "path/to/project/grammars/../psi-src" and "path/to/project/util-src"
+    psiInputPath=["../psi-src" "../util-src"]
+    psiImplUtilClass="com.example.MyPsiImplUtil"
+  }
+  myRule ::= ... { mixin="com.example.MyRuleMixin" implements="com.example.MyMarker" }
+</code></pre>
+
+<p><b>CLI override:</b> the headless generator accepts <code>--psi-input &lt;path&gt;</code>, repeatable
+to name several folders. When the CLI folders differ from the attribute's, the CLI folders win as a
+whole and a warning is printed. Pass <code>--strict-paths</code> to make such conflicts fatal.</p>
+
+</body>
+</html>

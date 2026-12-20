@@ -4,13 +4,19 @@
 
 package org.intellij.grammar.generator;
 
+import org.intellij.grammar.BnfPaths;
+import org.intellij.grammar.BnfPathsResolution;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.psi.BnfFile;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 
@@ -25,10 +31,29 @@ public class KotlinBnfGeneratorTest extends AbstractBnfGeneratorTest {
   protected @NotNull List<@NotNull Generator> createGenerators(@NotNull BnfFile psiFile,
                                                                @NotNull String outputPath,
                                                                @NotNull OutputOpener outputOpener) {
-    String psiModulePath = getRootAttribute(psiFile, KnownAttribute.PSI_OUTPUT_PATH);
-    String myProjectPath = myFullDataPath.substring(0, myFullDataPath.lastIndexOf(File.separatorChar) + 1);
-    String psiOutputPath = !psiModulePath.isEmpty() ? myProjectPath + psiModulePath : "";
-    return List.of(new KotlinParserGenerator(psiFile, "", outputPath, psiOutputPath, "", outputOpener));
+    Path parserPath        = resolveTestPath(psiFile, KnownAttribute.PARSER_OUTPUT_PATH);
+    // psiOutputDir is BNF-parent-relative in production; the deprecated psiOutputPath is
+    // content-root-relative. Both resolve against the test data root here, as on master.
+    Path psiDirPath        = resolveTestPath(psiFile, KnownAttribute.PSI_OUTPUT_DIR);
+    Path psiPath           = psiDirPath != null ? psiDirPath : resolveTestPath(psiFile, KnownAttribute.PSI_OUTPUT_PATH);
+    Path etHolderPath      = resolveTestPath(psiFile, KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
+    Path syntaxHolderPath  = resolveTestPath(psiFile, KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH);
+    Path converterPath     = resolveTestPath(psiFile, KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH);
+    Map<KnownAttribute<?>, List<Path>> map = new HashMap<>();
+    map.put(KnownAttribute.PARSER_OUTPUT_PATH, List.of(parserPath != null ? parserPath : Path.of(outputPath)));
+    if (psiPath != null) map.put(KnownAttribute.PSI_OUTPUT_DIR, List.of(psiPath));
+    if (etHolderPath != null) map.put(KnownAttribute.ELEMENT_TYPE_HOLDER_OUTPUT_PATH, List.of(etHolderPath));
+    if (syntaxHolderPath != null) map.put(KnownAttribute.SYNTAX_ELEMENT_TYPE_HOLDER_OUTPUT_PATH, List.of(syntaxHolderPath));
+    if (converterPath != null) map.put(KnownAttribute.ELEMENT_TYPE_CONVERTER_FACTORY_OUTPUT_PATH, List.of(converterPath));
+    BnfPathsResolution paths = BnfPaths.resolveExplicit(map);
+    return List.of(new KotlinParserGenerator(psiFile, "", "", outputOpener, paths));
+  }
+
+  private @Nullable Path resolveTestPath(@NotNull BnfFile psiFile, @NotNull KnownAttribute<String> attr) {
+    String relative = getRootAttribute(psiFile, attr);
+    if (relative == null || relative.isEmpty()) return null;
+    String projectPath = myFullDataPath.substring(0, myFullDataPath.lastIndexOf(File.separatorChar) + 1);
+    return Path.of(projectPath + relative);
   }
 
   @Override
@@ -38,7 +63,10 @@ public class KotlinBnfGeneratorTest extends AbstractBnfGeneratorTest {
     if (name.equals("SelfBnf.bnf") || name.equals("SelfFlex.bnf")) {
       String paramLine = "generate=[java=\"8\" names=\"long\" visitor-value=\"R\"]";
       assert text.contains(paramLine);
-      String patchedText = text.replace(paramLine, "generate=[java=\"8\" names=\"long\" visitor-value=\"R\" parser-api=\"syntax\"]");
+      // The self grammars generate Java PSI and set no PSI output dir; the Kotlin variant keeps
+      // its PSI apart from the parser to cover the split layout.
+      String patchedText = text.replace(paramLine, "generate=[java=\"8\" names=\"long\" visitor-value=\"R\" parser-api=\"syntax\"]\n" +
+                                                   "  psiOutputPath=\"grammar-kit/psi\"");
       return patchedText;
     }
     else {

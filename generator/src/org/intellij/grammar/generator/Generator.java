@@ -17,10 +17,14 @@ import com.intellij.util.ObjectUtils;
 import com.intellij.util.containers.ContainerUtil;
 import com.intellij.util.containers.JBIterable;
 import com.intellij.util.containers.MultiMap;
+import org.intellij.grammar.BnfPaths;
+import org.intellij.grammar.BnfPathsResolution;
 import org.intellij.grammar.KnownAttribute;
 import org.intellij.grammar.analysis.BnfFirstNextAnalyzer;
 import org.intellij.grammar.generator.NodeCalls.*;
+import org.intellij.grammar.generator.java.JavaNames;
 import org.intellij.grammar.java.JavaHelper;
+import org.intellij.grammar.java.PsiHelperFactory;
 import org.intellij.grammar.psi.*;
 import org.intellij.grammar.psi.impl.GrammarUtil;
 import org.jetbrains.annotations.NotNull;
@@ -29,6 +33,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.File;
 import java.io.IOException;
 import java.util.*;
+import java.util.function.Function;
 
 import static java.lang.String.format;
 import static org.intellij.grammar.generator.ParserGeneratorUtil.ConsumeType;
@@ -42,6 +47,21 @@ import static org.intellij.grammar.psi.BnfAttributes.getAttribute;
 import static org.intellij.grammar.psi.BnfAttributes.getRootAttribute;
 import static org.intellij.grammar.psi.BnfRules.getSynonymTargetOrSelf;
 
+/**
+ * Sealed base for the BNF-to-source code emitters. A {@code Generator} consumes a parsed
+ * {@link BnfFile} together with its {@link GenOptions} and produces a parser (and, depending on
+ * the target, PSI / element-type holders) by writing source files through {@link FilePrinter}
+ * and {@link OutputOpener}.
+ * <p>
+ * This class owns target-agnostic concerns: locating rules, computing element types, building
+ * the rule graph and FIRST/NEXT analysis, tracking lambdas/meta-method fields shared across
+ * generated parser methods, and gathering token sets emitted for token-choice expressions.
+ * Anything that depends on the target language's syntax (method generation, node calls, recovery
+ * snippets) is left abstract for subclasses to implement.
+ * <p>
+ * Subclasses are sealed to {@link JavaParserGenerator} and {@link KotlinParserGenerator}.
+ * Instances are single-use: state accumulated during one {@link #generate()} call is not reset.
+ */
 public sealed abstract class Generator permits JavaParserGenerator, KotlinParserGenerator {
   private static final Logger LOG = Logger.getInstance(Generator.class);
 
@@ -49,12 +69,13 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
    * The input BNF file to generate the parser from.
    */
   protected final @NotNull BnfFile myFile;
-  protected final @NotNull String myOutputPath;
+  protected final @NotNull BnfPathsResolution myPaths;
 
   /**
-   * The package prefix to use for the generated parser.
+   * The package prefix of each output folder, by the folder path: the leading part of a class
+   * package that the folder does not repeat as subfolders (the package prefix of a source root).
    */
-  protected final @NotNull String myPackagePrefix;
+  protected final @NotNull Function<? super String, String> myPackagePrefixes;
   protected final @NotNull String mySourcePath;
   protected final @Nullable String myGrammarRoot;
   protected final @Nullable String myGrammarRootParser;
@@ -71,6 +92,9 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
   protected final BnfFirstNextAnalyzer myFirstNextAnalyzer;
   protected final ExpressionHelper myExpressionHelper;
   protected final JavaHelper myJavaHelper;
+  private final @NotNull Map<KnownAttribute<?>, JavaHelper> myScopedHelpers = new HashMap<>();
+  /** Whether a class named by an attribute is outside the input path, by "attribute class"; each class is reported once. */
+  private final @NotNull Map<String, Boolean> myInputScopeChecks = new HashMap<>();
 
   final @NotNull Map<String, RuleInfo> myRuleInfos = new TreeMap<>();
 
@@ -116,19 +140,19 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
 
   protected Generator(@NotNull BnfFile psiFile,
                       @NotNull String sourcePath,
-                      @NotNull String outputPath,
-                      @NotNull String packagePrefix,
+                      @NotNull Function<? super String, String> packagePrefixes,
                       @NotNull String outputFileExtension,
                       @NotNull OutputOpener outputOpener,
-                      @NotNull NameRenderer nameRenderer) {
+                      @NotNull NameRenderer nameRenderer,
+                      @NotNull BnfPathsResolution paths) {
     myFile = psiFile;
 
     G = new GenOptions(psiFile);
     N = G.names;
     R = nameRenderer;
     mySourcePath = sourcePath;
-    myOutputPath = outputPath;
-    myPackagePrefix = packagePrefix;
+    myPaths = paths;
+    myPackagePrefixes = packagePrefixes;
     myOutputFileExtension = outputFileExtension;
     myOpener = outputOpener;
 
@@ -142,10 +166,19 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     myJavaHelper = JavaHelper.getJavaHelper(myFile);
   }
 
+  /**
+   * Runs the full generation pipeline for this target: emits the parser and any auxiliary
+   * artifacts (element-type holders, PSI interfaces/impls, visitor) the target supports.
+   */
   public abstract void generate() throws IOException;
 
+  /**
+   * Emits only the parser source(s). One file is produced per distinct
+   * {@link KnownAttribute#PARSER_CLASS} value across the grammar's rules.
+   */
   public abstract void generateParser() throws IOException;
 
+  /** Emits the {@link KnownAttribute#CLASS_HEADER classHeader} preamble for {@code className}, if one is configured. */
   protected final void generateFileHeader(String className) {
     String header = getRootAttribute(myFile, KnownAttribute.CLASS_HEADER, className);
     String text = StringUtil.isEmpty(header) ? "" : getStringOrFile(header);
@@ -183,14 +216,70 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
              "// " + classHeader;
   }
 
-  protected void openOutput(String className) throws IOException {
-    String classNameAdjusted = myPackagePrefix.isEmpty() ? className : StringUtil.trimStart(className, myPackagePrefix + ".");
-    File file = new File(myOutputPath, classNameAdjusted.replace('.', File.separatorChar) + "." + myOutputFileExtension);
+  /**
+   * Opens an output file for {@code className} under {@code basePath} (with the package prefix of
+   * {@code basePath} in {@link #myPackagePrefixes} stripped from the FQN), and installs a fresh {@link FilePrinter} as the current output sink.
+   * Callers pass the resolved path attribute that owns the artifact, e.g.
+   * {@code myPaths.pathString(KnownAttribute.PARSER_OUTPUT_PATH)} —
+   * {@link BnfPathsResolution#pathString} throws if the attribute has no value, so a missing
+   * directory surfaces at the call site rather than here.
+   */
+  protected void openOutput(@NotNull String className, @NotNull String basePath) throws IOException {
+    String packagePrefix = myPackagePrefixes.apply(basePath);
+    String classNameAdjusted = packagePrefix.isEmpty() ? className : StringUtil.trimStart(className, packagePrefix + ".");
+    File file = new File(basePath, classNameAdjusted.replace('.', File.separatorChar) + "." + myOutputFileExtension);
     myPrinter = new FilePrinter(myOpener.openOutput(className, file, myFile));
   }
 
   protected void closeOutput() {
     myPrinter.close();
+  }
+
+  /**
+   * Returns a {@link JavaHelper} whose class-lookup scope is narrowed by the {@code *InputPath}
+   * sibling of {@code attribute}, anchored at the BNF psi node that declares it. When the
+   * attribute is not declared in the grammar, falls back to the rule (or file) — in which case
+   * only the global {@code inputPath} default applies.
+   */
+  protected final @NotNull JavaHelper helperFor(@Nullable BnfRule rule, @NotNull KnownAttribute<?> attribute) {
+    // BnfPaths.referencePaths consults grammar-level (root) attributes; per-rule scoping is not
+    // supported today. The rule parameter is retained for callers' clarity and future expansion.
+    PsiHelperFactory factory = myFile.getProject().getService(PsiHelperFactory.class);
+    if (factory == null) {
+      // Headless / CLI: AsmHelper has no scope concept; one shared instance is sufficient.
+      return myJavaHelper;
+    }
+    return myScopedHelpers.computeIfAbsent(attribute, attr -> factory.getInstance(myPaths, attr));
+  }
+
+  /**
+   * Warns once per class when {@code className}, named by {@code attribute} (mixin, extends,
+   * stubClass, implements, psiImplUtilClass), is a project class outside the {@code *InputPath} scope of the attribute:
+   * the generator then cannot see its methods and silently emits different PSI. The warning goes
+   * through {@link #addWarning}, never into the generated code. Headless runs have no project
+   * index and no scope, so they skip the check.
+   *
+   * @return whether the class is outside the input path, reported now or before
+   */
+  protected final boolean checkInputScope(@Nullable String className, @NotNull KnownAttribute<?> attribute) {
+    // a name without a dot is a rule (extends=rule) or a class of the default package
+    if (StringUtil.isEmpty(className) || !className.contains(".")) return false;
+    String rawClassName = JavaNames.getRawClassName(className);
+    return myInputScopeChecks.computeIfAbsent(attribute.getName() + " " + rawClassName,
+                                              key -> reportClassOutsideInputScope(rawClassName, attribute));
+  }
+
+  private boolean reportClassOutsideInputScope(@NotNull String className, @NotNull KnownAttribute<?> attribute) {
+    PsiHelperFactory factory = myFile.getProject().getService(PsiHelperFactory.class);
+    if (factory == null) return false;
+    var root = factory.findClassRootOutsideScope(myPaths, attribute, className);
+    if (root == null) return false;
+    KnownAttribute<?> inputAttribute = ObjectUtils.notNull(BnfPaths.INPUT_FOR.get(attribute), KnownAttribute.INPUT_PATH);
+    addWarning(myFile.getName() + ": " + attribute.getName() + " class " + className + " is outside the input path " +
+               StringUtil.join(BnfPaths.referencePaths(myPaths, attribute), ", ") + " but found in " + root.getPath() +
+               "; its methods are not used for generation. Add the folder that holds it to " + inputAttribute.getName() +
+               " (or inputPath)");
+    return true;
   }
 
   public void out(String s, Object... args) {
@@ -209,13 +298,19 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return myShortener.shorten(s);
   }
 
+  /** Sets indent in the printer to zero. */
   protected void resetOffset() {
     myPrinter.resetOffset();
   }
 
   protected enum TypeKind {CLASS, INTERFACE, ABSTRACT_CLASS}
 
-  protected @NotNull Set<String> collectClasses(Set<String> imports, String packageName) {
+  /**
+   * Returns the short names of generated PSI interface/impl classes that are reachable from
+   * {@code packageName} via {@code imports} (own package or wildcard imports). The result feeds
+   * the name shortener so that those generated classes are not accidentally short-named to clash.
+   */
+  protected @NotNull Set<String> collectClasses(@NotNull Set<String> imports, @NotNull String packageName) {
     Set<String> includedPackages = JBIterable.from(imports)
       .filter(o -> !o.startsWith("static") && o.endsWith(".*"))
       .map(o -> StringUtil.trimEnd(o, ".*"))
@@ -228,6 +323,12 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return includedClasses;
   }
 
+  /**
+   * Returns the constant name a {@code Parser} lambda for {@code nodeCall} should be referenced
+   * by, registering its body in {@link #myParserLambdas} on first request. If the call doesn't
+   * just delegate to {@code nextName(...)}, that {@code nextName} is added to
+   * {@link #myInlinedChildNodes} so its child generation is skipped (the lambda inlines it).
+   */
   @NotNull String getParserLambdaRef(@NotNull NodeCall nodeCall, @NotNull String nextName) {
     String constantName = CommonRendererUtils.getWrapperParserConstantName(nextName);
     String targetClass = myRenderedLambdas.get(constantName);
@@ -248,6 +349,11 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return Objects.requireNonNull(myRuleInfos.get(rule.getName()));
   }
 
+  /**
+   * Marks rules whose generated PSI impl should be {@code abstract}: rules without modifiers,
+   * recovery, or hooks, that aren't reused as another rule's element type, aren't the grammar
+   * root, and the rule graph reports as collapsible with no incoming references.
+   */
   protected void calcAbstractRules() {
     final var reusedRules = new HashSet<String>();
     for (BnfRule rule : myFile.getRules()) {
@@ -277,11 +383,22 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return generateNodeCall(rule, node, nextName, null);
   }
 
+  /**
+   * Builds the {@link NodeCall} that invokes the parser for {@code node} from inside {@code rule}.
+   * For tokens this is a {@code consumeToken}; for sub-rules, a method call to the generated rule
+   * function; for external/meta references, the appropriate external/meta call. {@code nextName}
+   * is the function name to use when the call has to be inlined as a nested helper.
+   */
   abstract NodeCall generateNodeCall(@NotNull BnfRule rule,
                                      @Nullable BnfExpression node,
                                      @NotNull String nextName,
                                      @Nullable ConsumeType forcedConsumeType);
 
+  /**
+   * If {@code children} is a homogeneous list of at least two tokens, registers a token-set
+   * constant for them in {@link #myChoiceTokenSets} and returns a {@code consumeTokenFast(set)}
+   * call. Returns {@code null} when no such optimization applies.
+   */
   @Nullable NodeCall generateTokenChoiceCall(@NotNull List<BnfExpression> children,
                                              @NotNull ConsumeType consumeType,
                                              @NotNull String funcName) {
@@ -301,6 +418,12 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return instantiateTokenChoiceCall(consumeType, tokenSetName);
   }
 
+  /**
+   * Folds a run of consecutive token children starting at {@code startIndex} into a single
+   * {@code consumeTokens}/{@code parseTokens} call when at least two tokens fit. {@code skip}
+   * is set to the number of children to bypass in the caller's loop, and pin information is
+   * propagated through {@code pinMatcher}.
+   */
   abstract @NotNull NodeCall generateTokenSequenceCall(@NotNull List<BnfExpression> children,
                                                        int startIndex,
                                                        PinMatcher pinMatcher,
@@ -310,10 +433,21 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
                                                        boolean rollbackOnFail,
                                                        ConsumeType consumeType);
 
+  /** Builds the target-specific {@code consumeToken(set)} call that backs {@link #generateTokenChoiceCall}. */
   abstract @NotNull NodeCall instantiateTokenChoiceCall(@NotNull ConsumeType consumeType, @NotNull String tokenSetName);
 
+  /**
+   * Emits an early-exit FIRST-set check for {@code rule}: when the next token can't possibly
+   * begin {@code rule}, return {@code false} immediately. Returns the (possibly cleared)
+   * {@code frameName} to use in the section header when the FIRST set was emitted inline.
+   */
   protected abstract @Nullable String generateFirstCheck(@NotNull BnfRule rule, @Nullable String frameName, boolean skipIfOne);
 
+  /**
+   * Maps an entry of a FIRST set (token name, quoted text, or rule reference marker) to the
+   * generated element-type constant. Returns {@code null} for non-token entries (rules,
+   * external markers like {@code <<…>>}) that have no concrete element type.
+   */
   protected @Nullable String firstToElementType(String first) {
     if (first.startsWith("#") || first.startsWith("-") || first.startsWith("<<")) return null;
     String value = GrammarUtil.unquote(first);
@@ -338,6 +472,12 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     }
   }
 
+  /**
+   * Recursively emits helper parser methods for {@code child} (and, for external expressions,
+   * for each non-atomic argument). Atomic and pure-token-sequence children are skipped because
+   * their calls are inlined; children already marked as inlined via {@link #myInlinedChildNodes}
+   * are also skipped.
+   */
   void generateNodeChild(@NotNull BnfRule rule,
                          @NotNull BnfExpression child,
                          @NotNull String funcName,
@@ -371,6 +511,13 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     // else do not generate
   }
 
+  /**
+   * Emits a call to an external rule / meta rule. {@code expressions} holds the call form
+   * {@code [methodName, arg1, arg2, ...]}; if it targets an external grammar rule, that rule's
+   * own argument list is merged in. Each argument is rendered via {@link #generateWrappedNodeCall}.
+   * Returns a {@link MetaMethodCall} when the target is a meta rule, otherwise a
+   * {@link MethodCallWithArguments}.
+   */
   @NotNull NodeCall generateExternalCall(@NotNull BnfRule rule,
                                          @NotNull List<BnfExpression> expressions,
                                          @NotNull String nextName,
@@ -455,17 +602,24 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return !parserClass.equals(ruleInfo(rule).parserClass);
   }
 
+  /** Formats a meta-rule parameter name (the {@code <<x>>} placeholder text) to its identifier in generated code. */
   @NotNull String formatMetaParamName(@NotNull String s) {
     String argName = s.trim();
     return N.metaParamPrefix + (N.metaParamPrefix.isEmpty() || "_".equals(N.metaParamPrefix) ? argName : StringUtil.capitalize(argName));
   }
 
+  /** Collects meta-parameter placeholders ({@code <<x>>}) used in {@code expression} and returns their generated parameter names. */
   protected final @NotNull List<String> collectMetaParametersFormatted(@NotNull BnfRule rule, @Nullable BnfExpression expression) {
     if (expression == null) return Collections.emptyList();
     return ContainerUtil.map(GrammarUtil.collectMetaParameters(rule, expression),
                              it -> formatMetaParamName(it.substring(2, it.length() - 2)));
   }
 
+  /**
+   * Returns the consume type that should be used when calling {@code rule}. A consume-type
+   * forced by an enclosing expression rule is honored only when {@code contextRule} is itself
+   * an expression rule; otherwise the rule's own default is used.
+   */
   protected final @NotNull ConsumeType getRuleConsumeType(@NotNull BnfRule rule, @Nullable BnfRule contextRule) {
     ConsumeType forcedConsumeType = ExpressionGeneratorHelper.fixForcedConsumeType(myExpressionHelper, rule, null, null);
     if (forcedConsumeType != null && contextRule != null && myExpressionHelper.getExpressionInfo(contextRule) == null) {
@@ -475,6 +629,12 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return ObjectUtils.chooseNotNull(forcedConsumeType, ConsumeType.forRule(rule));
   }
 
+  /**
+   * Resolves the consume type to use when emitting a call for {@code node} inside {@code rule}.
+   * A non-leading sequence child whose preceding alternatives can also start at the same token
+   * is forced back to {@link ConsumeType#DEFAULT} to avoid swallowing tokens belonging to a
+   * sibling alternative.
+   */
   protected final @NotNull ConsumeType getEffectiveConsumeType(@NotNull BnfRule rule,
                                                                @Nullable BnfExpression node,
                                                                @Nullable ConsumeType forcedConsumeType) {
@@ -493,6 +653,7 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return fixed != null ? fixed : ConsumeType.forRule(rule);
   }
 
+  /** True if {@code tokenName} is a regexp token that matches whitespace, isn't referenced by the grammar, and isn't a generic identifier/number. */
   protected final boolean isIgnoredWhitespaceToken(@NotNull String tokenName, @NotNull String tokenText) {
     return isRegexpToken(tokenText) &&
            !myTokensUsedInGrammar.contains(tokenName) &&
@@ -500,6 +661,12 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
            !matchesAny(getRegexpTokenRegexp(tokenText), "a", "1", "_", ".");
   }
 
+  /**
+   * Wraps the call for {@code nested} as a {@link NodeArgument} suitable for passing to another
+   * generated parser function. Plain method calls become method references, meta-method calls
+   * that don't reference meta-parameters are cached in static fields, and everything else is
+   * rendered as a parser-lambda reference via {@link #getParserLambdaRef}.
+   */
   @NotNull
   NodeArgument generateWrappedNodeCall(@NotNull BnfRule rule, @Nullable BnfExpression nested, @NotNull String nextName) {
     NodeCall nodeCall = generateNodeCall(rule, nested, nextName);
@@ -520,6 +687,7 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     }
   }
 
+  /** Caches a parameter-free meta-method {@code call} as a static {@code Parser} field and returns its name. */
   private @NotNull String getMetaMethodFieldRef(@NotNull String call, @NotNull String nextName) {
     String fieldName = CommonRendererUtils.getWrapperParserConstantName(nextName);
     myMetaMethodFields.putIfAbsent(fieldName, call);
@@ -535,6 +703,11 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
   }
 
   /**
+   * Builds the {@code #auto} recovery predicate for {@code rule}: a check that the current
+   * token is none of the FIRST-of-NEXT element types. Registers it as a parser lambda and
+   * returns its constant name. Emits a warning and produces an empty token list when the NEXT
+   * set contains references that don't reduce to concrete element types.
+   *
    * @noinspection StringEquality
    */
   protected String generateAutoRecoverCall(BnfRule rule) {
@@ -565,6 +738,7 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return constantName;
   }
 
+  /** Renders the body of the auto-recovery lambda — a {@code !nextTokenIsFast(...)} expression in the target language. */
   abstract StringBuilder generateAutoRecoveryCall(List<String> tokenTypes);
 
   protected final @NotNull String getElementType(String token) {
@@ -575,6 +749,11 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return CommonRendererUtils.getElementType(rule, G.generateElementCase);
   }
 
+  /**
+   * From the rule {@code extends} graph, builds the {@code EXTENDS_SETS_} groups: the element-type
+   * sets the runtime uses to answer "is X-as-element-type also a Y?" Skips fake/synonym rules
+   * with no own element type and drops smaller sets fully contained in larger ones.
+   */
   protected @NotNull List<Set<String>> buildExtendsSet(@NotNull MultiMap<BnfRule, BnfRule> map) {
     if (map.isEmpty()) return Collections.emptyList();
     List<Set<String>> result = new ArrayList<>();
@@ -604,6 +783,7 @@ public sealed abstract class Generator permits JavaParserGenerator, KotlinParser
     return result;
   }
 
+  /** Reports a generator warning — to {@code stdout} under tests, otherwise as an IDE notification. */
   public void addWarning(String text) {
     if (ApplicationManager.getApplication().isUnitTestMode()) {
       //noinspection UseOfSystemOutOrSystemErr

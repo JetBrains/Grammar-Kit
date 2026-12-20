@@ -86,6 +86,12 @@ BnfFile:SelfBnf.bnf
         PsiElement(=)('=')
         BNF_STRING_LITERAL_EXPRESSION: "org.intellij.grammar.psi.impl.GrammarPsiImplUtil"
           PsiElement(string)('"org.intellij.grammar.psi.impl.GrammarPsiImplUtil"')
+      PsiWhiteSpace('\n  ')
+      BNF_ATTR:inputPath
+        PsiElement(id)('inputPath')
+        PsiElement(=)('=')
+        BNF_STRING_LITERAL_EXPRESSION: ".."
+          PsiElement(string)('".."')
       PsiWhiteSpace('\n\n  ')
       BNF_ATTR:elementTypeHolderClass
         PsiElement(id)('elementTypeHolderClass')
@@ -128,12 +134,6 @@ BnfFile:SelfBnf.bnf
         PsiElement(=)('=')
         BNF_STRING_LITERAL_EXPRESSION: "org.intellij.grammar.syntax.grammar.GrammarParserUtil"
           PsiElement(string)('"org.intellij.grammar.syntax.grammar.GrammarParserUtil"')
-      PsiWhiteSpace('\n  ')
-      BNF_ATTR:psiOutputPath
-        PsiElement(id)('psiOutputPath')
-        PsiElement(=)('=')
-        BNF_STRING_LITERAL_EXPRESSION: "grammar-kit/psi"
-          PsiElement(string)('"grammar-kit/psi"')
       PsiWhiteSpace('\n  \n  ')
       BNF_ATTR:tokens
         PsiElement(id)('tokens')

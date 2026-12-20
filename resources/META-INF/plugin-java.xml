@@ -2,8 +2,7 @@
 <idea-plugin>
   <resource-bundle>messages.GrammarKitBundle</resource-bundle>
   <extensions defaultExtensionNs="com.intellij">
-    <projectService serviceInterface="org.intellij.grammar.java.JavaHelper"
-                    serviceImplementation="org.intellij.grammar.java.PsiHelper"/>
+    <projectService serviceImplementation="org.intellij.grammar.java.PsiHelperFactory"/>
     <referencesSearch implementation="org.intellij.jflex.psi.impl.JFlexStateUsageSearcher"/>
     <regExpLanguageHost forClass="org.intellij.grammar.psi.impl.BnfStringImpl"
                         implementationClass="org.intellij.grammar.psi.impl.BnfStringRegexHost"/>
@@ -15,6 +14,10 @@
     <notificationGroup id="grammarkit.parser.generator.log" displayType="NONE" key="notification.group.parser.generator.log"/>
 
     <useScopeEnlarger implementation="org.intellij.grammar.search.BnfJavaFileUseScopeEnlarger"/>
+
+    <localInspection language="BNF" level="WARNING" groupKey="inspection.group.bnf" enabledByDefault="true"
+                     implementationClass="org.intellij.grammar.inspection.BnfInputPathInspection"
+                     key="inspection.bnf.input.path.display.name"/>
   </extensions>
   <actions>
     <group id="grammar.group">

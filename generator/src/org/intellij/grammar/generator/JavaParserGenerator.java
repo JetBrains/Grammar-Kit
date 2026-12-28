@@ -1768,13 +1768,15 @@ public final class JavaParserGenerator extends Generator {
                                   boolean isInPsiUtil,
                                   Set<String> visited) {
     List<String> methodTypes = method == null ? Collections.emptyList() : myJavaHelper.getMethodTypes(method);
-    String returnType = methodTypes.isEmpty() ? "void" : shorten(methodTypes.get(0));
+    List<TypeParameterInfo> genericParameters = myJavaHelper.getGenericParameters(method);
+    String bound = isInPsiUtil ? TypeParameterInfo.getReceiverBound(genericParameters, methodTypes) : null;
+    String returnType = methodTypes.isEmpty() ? "void" : shorten(bound == null ? methodTypes.get(0) : bound);
+    if (bound != null) genericParameters = emptyList();
     int offset = methodTypes.isEmpty() || isInPsiUtil && methodTypes.size() < 3 ? 0 :
                  isInPsiUtil ? 3 : 1;
     if (!visited.add(methodName + methodTypes.subList(offset, methodTypes.size()))) return;
     if (intf && methodTypes.size() == offset && "toString".equals(methodName)) return;
 
-    List<TypeParameterInfo> genericParameters = myJavaHelper.getGenericParameters(method);
     List<String> exceptionList = myJavaHelper.getExceptionList(method);
 
     if (!intf /*|| hasMethodInInfos*/) out(shorten(JavaBnfConstants.OVERRIDE_ANNO));

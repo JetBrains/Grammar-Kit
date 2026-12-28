@@ -16,11 +16,36 @@
 
 package org.intellij.grammar.test;
 
+import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiNamedElement;
 import org.jetbrains.annotations.*;
 
 import java.util.List;
 
 public class UtilMethods {
+  public abstract static class BroadBase implements PsiElement {}
+  public abstract static class NamedBase implements PsiNamedElement {}
+
+  public static <TElement extends PsiNamedElement> TElement setName(TElement element, @NonNls String name) {
+    return element;
+  }
+
+  public static PsiElement general(PsiElement element) { return element; }
+  public static PsiElement clash(PsiElement element, List<String> values) { return element; }
+  public static <T extends PsiNamedElement> T clash(T element, List<PsiElement> values) { return element; }
+  public static PsiElement preferred(PsiElement element, String value) { return element; }
+  public static <T extends PsiNamedElement> T preferred(T element, String name) { return element; }
+
+  public static <T extends PsiNamedElement> T reversed(T element, String name) { return element; }
+  public static PsiElement reversed(PsiElement element, String value) { return element; }
+  public static <T extends PsiNamedElement> T repeated(T element, T other) { return other; }
+  public static <T extends PsiNamedElement> T nested(T element, List<T> values) { return element; }
+  public static <T extends PsiNamedElement> List<T> children(T element) { return null; }
+  public static <T extends PsiNamedElement, U extends T> T related(T element, U other) { return other; }
+  public static <T extends PsiNamedElement & X> T intersection(T element) { return element; }
+  public static <T extends List<String>> T parameterized(T element) { return element; }
+  public static <T> T unbounded(T element) { return element; }
+
   interface X { }
 
   interface Y { }

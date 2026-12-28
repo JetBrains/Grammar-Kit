@@ -25,9 +25,8 @@ import java.util.List;
  * minimal {@code LightPsi} runtime where ASM is missing.
  * <p>
  * Limitation compared to {@link AsmHelper}: parameter names cannot be recovered from reflection,
- * so {@link #getMethodTypes} synthesises {@code "p0"}, {@code "p1"}… placeholders. Type annotations
- * on parameters are also not exposed — {@link #getParameterAnnotations} falls back to the method's
- * own annotation list.
+ * so {@link #getMethodTypes} synthesises {@code "p0"}, {@code "p1"}… placeholders.
+ * Only runtime-retained annotations are visible.
  */
 public class ReflectionHelper extends JavaHelper {
   private static @Nullable Class<?> findClassSafe(String className) {
@@ -110,6 +109,16 @@ public class ReflectionHelper extends JavaHelper {
   }
 
   @Override
+  List<String> getDirectSuperTypes(String className) {
+    Class<?> type = findClassSafe(className);
+    if (type == null) return Collections.emptyList();
+    List<String> result = new ArrayList<>();
+    for (Class<?> parent : type.getInterfaces()) result.add(parent.getName());
+    if (type.getSuperclass() != null) result.add(type.getSuperclass().getName());
+    return result;
+  }
+
+  @Override
   public @Nullable String getSuperClassName(@Nullable String className) {
     Class<?> aClass = findClassSafe(className);
     Class<?> superClass = aClass == null ? null : aClass.getSuperclass();
@@ -119,13 +128,14 @@ public class ReflectionHelper extends JavaHelper {
   @Override
   public @NotNull List<String> getMethodTypes(NavigatablePsiElement method) {
     if (method == null) return Collections.emptyList();
-    Method delegate = ((MyElement<Method>)method).delegate;
+    Executable delegate = ((MyElement<Executable>)method).delegate;
     Type[] parameterTypes = delegate.getGenericParameterTypes();
-    List<String> result = new ArrayList<>(parameterTypes.length + 1);
-    result.add(delegate.getGenericReturnType().toString());
+    List<String> result = new ArrayList<>(2 * parameterTypes.length + 1);
+    result.add(delegate instanceof Method m ? m.getGenericReturnType().getTypeName() : "void");
     int paramCounter = 0;
     for (Type parameterType : parameterTypes) {
-      result.add(parameterType.toString());
+      String typeName = parameterType.getTypeName();
+      result.add(parameterType instanceof TypeVariable<?> ? "<" + typeName + ">" : typeName);
       result.add("p" + (paramCounter++));
     }
     return result;
@@ -134,9 +144,9 @@ public class ReflectionHelper extends JavaHelper {
   @Override
   public List<TypeParameterInfo> getGenericParameters(NavigatablePsiElement method) {
     if (method == null) return Collections.emptyList();
-    Method delegate = ((MyElement<Method>)method).delegate;
+    Executable delegate = ((MyElement<Executable>)method).delegate;
 
-    TypeVariable<Method>[] typeParameters = delegate.getTypeParameters();
+    TypeVariable<?>[] typeParameters = delegate.getTypeParameters();
     return ContainerUtil.map(typeParameters, param -> new TypeParameterInfo(
       param.getName(),
       ContainerUtil.mapNotNull(param.getBounds(), type -> {
@@ -149,7 +159,7 @@ public class ReflectionHelper extends JavaHelper {
   @Override
   public List<String> getExceptionList(NavigatablePsiElement method) {
     if (method == null) return Collections.emptyList();
-    Method delegate = ((MyElement<Method>)method).delegate;
+    Executable delegate = ((MyElement<Executable>)method).delegate;
 
     Class<?>[] exceptionTypes = delegate.getExceptionTypes();
     return ContainerUtil.map(exceptionTypes, Class::getName);
@@ -158,7 +168,7 @@ public class ReflectionHelper extends JavaHelper {
   @Override
   public @NotNull String getDeclaringClass(@Nullable NavigatablePsiElement method) {
     if (method == null) return "";
-    return ((MyElement<Method>)method).delegate.getDeclaringClass().getName();
+    return ((MyElement<Executable>)method).delegate.getDeclaringClass().getName();
   }
 
   @Override
@@ -171,9 +181,8 @@ public class ReflectionHelper extends JavaHelper {
   @Override
   public @NotNull List<String> getParameterAnnotations(@Nullable NavigatablePsiElement method, int paramIndex) {
     if (method == null) return Collections.emptyList();
-    Method delegate = ((MyElement<Method>)method).delegate;
-    AnnotatedType[] parameterTypes = delegate.getAnnotatedParameterTypes();
-    if (paramIndex < 0 || paramIndex >= parameterTypes.length) return Collections.emptyList();
-    return getAnnotationsInner(delegate);
+    Executable delegate = ((MyElement<Executable>)method).delegate;
+    if (paramIndex < 0 || paramIndex >= delegate.getParameterCount()) return Collections.emptyList();
+    return getAnnotationsInner(delegate.getParameters()[paramIndex]);
   }
 }

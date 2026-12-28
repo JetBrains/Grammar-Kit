@@ -6,6 +6,8 @@ package org.intellij.grammar.java;
 
 import com.intellij.psi.*;
 import com.intellij.util.*;
+import org.intellij.grammar.generator.CommonRendererUtils;
+import org.intellij.grammar.generator.NameFormat;
 import org.intellij.grammar.psi.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -129,44 +131,136 @@ public abstract class JavaHelper {
                                                                   @Nullable String methodName,
                                                                   @Nullable BnfRule rule) {
     if (rule == null) return Collections.emptyList();
-    List<NavigatablePsiElement> methods = Collections.emptyList();
-    String selectedSuperClass = null;
-    main: for (String ruleClass : BnfRules.getRuleClasses(rule)) {
-      for (String utilClass = psiImplUtilClass; utilClass != null; utilClass = getSuperClassName(utilClass)) {
-        methods = findClassMethods(utilClass, MethodType.STATIC, methodName, -1, ruleClass);
-        selectedSuperClass = ruleClass;
-        if (!methods.isEmpty()) break main;
+    Set<String> ruleClasses = BnfRules.getRuleClasses(rule);
+    List<RuleMethod> candidates = new ArrayList<>();
+    // Keep ordinary lookup (including PSI's parameterized type checks) and its search order.
+    main: for (String ruleClass : ruleClasses) {
+      for (String util = psiImplUtilClass; util != null; util = getSuperClassName(util)) {
+        for (var method : findClassMethods(util, MethodType.STATIC, methodName, -1, ruleClass)) {
+          List<String> types = getMethodTypes(method);
+          if (types.size() < 3) continue;
+          String receiver = TypeParameterInfo.withoutTypeAnnotations(types.get(1));
+          // Reflection can match a type variable by erasure. Validate it below instead.
+          if (receiver.startsWith("<")) continue;
+          // Lookup already checked the type arguments. Compare the applicable receivers
+          // by class name because the hierarchy contains qualified names without arguments.
+          int arguments = receiver.indexOf('<');
+          String rawReceiver = arguments < 0 ? receiver : receiver.substring(0, arguments);
+          candidates.add(new RuleMethod(method, rawReceiver, types));
+        }
+        if (!candidates.isEmpty()) break main;
       }
     }
-    return filterOutShadowedRuleImplMethods(selectedSuperClass, methods);
+
+    // A generated parent may not exist in the project yet. Its declared interfaces
+    // are still available in the grammar. Keep ordinary lookup's search order intact.
+    ruleClasses.addAll(ruleInterfaces(rule));
+    for (String util = psiImplUtilClass; util != null; util = getSuperClassName(util)) {
+      int before = candidates.size();
+      for (var method : findClassMethods(util, MethodType.STATIC, methodName, -1, "*")) {
+        if (!isPublic(method)) continue;
+        List<TypeParameterInfo> parameters = getGenericParameters(method);
+        if (parameters.size() != 1) continue;
+        List<String> types = getMethodTypes(method);
+        String bound = TypeParameterInfo.getReceiverBound(parameters, types);
+        if (bound == null || !matchesBound(ruleClasses, bound)) continue;
+        String variable = parameters.get(0).getName();
+        List<String> exceptions = getExceptionList(method);
+        if (exceptions.contains(variable) || exceptions.contains("<" + variable + ">")) continue;
+        candidates.add(new RuleMethod(method, bound, types));
+      }
+      if (candidates.size() != before) break;
+    }
+    return filterOutShadowedRuleImplMethods(candidates, rule, ruleClasses);
   }
 
-  private @NotNull List<NavigatablePsiElement> filterOutShadowedRuleImplMethods(String selectedClass,
-                                                                                List<NavigatablePsiElement> methods) {
-    if (methods.size() <= 1) return methods;
+  private static Set<String> ruleInterfaces(BnfRule rule) {
+    BnfFile file = (BnfFile)rule.getContainingFile();
+    NameFormat format = NameFormat.forPsiClass(file);
+    Set<String> interfaces = new LinkedHashSet<>();
+    Set<BnfRule> seen = new HashSet<>();
+    for (BnfRule current = rule; current != null && seen.add(current); current = BnfRules.getEffectiveSuperRule(file, current)) {
+      interfaces.addAll(BnfRules.getSuperInterfaceNames(file, current, format));
+    }
+    return interfaces;
+  }
 
-    List<NavigatablePsiElement> result = new ArrayList<>(methods);
-    Map<String, NavigatablePsiElement> prototypes = new LinkedHashMap<>();
-    for (NavigatablePsiElement m2 : methods) {
-      List<String> types = getMethodTypes(m2);
-      String proto = m2.getName() + types.subList(3, types.size());
-      NavigatablePsiElement m1 = prototypes.get(proto);
-      if (m1 == null) {
-        prototypes.put(proto, m2);
+  private boolean matchesBound(Set<String> ruleClasses, String bound) {
+    if (ruleClasses.contains(bound)) return true;
+    Set<String> visited = new HashSet<>();
+    List<String> pending = new ArrayList<>(ruleClasses);
+    for (int i = 0; i < pending.size(); i++) {
+      String type = pending.get(i);
+      if (type == null || !visited.add(type)) continue;
+      if (bound.equals(type)) return true;
+      pending.addAll(getDirectSuperTypes(type));
+    }
+    return false;
+  }
+
+  List<String> getDirectSuperTypes(String className) {
+    return Collections.emptyList();
+  }
+
+  private record RuleMethod(NavigatablePsiElement method, String receiver, List<String> types) {
+    // Parameter names and annotations do not distinguish Java overloads.
+    List<String> prototype(JavaHelper helper) {
+      List<String> result = new ArrayList<>();
+      result.add(method.getName());
+      for (int i = 3; i < types.size(); i += 2) {
+        // Removing the receiver can turn distinct utility overloads into a name clash.
+        String type = TypeParameterInfo.withoutTypeAnnotations(types.get(i));
+        if (type.startsWith("<")) {
+          for (TypeParameterInfo variable : helper.getGenericParameters(method)) {
+            String marker = "<" + variable.getName() + ">";
+            if (!type.startsWith(marker)) continue;
+            List<String> bounds = variable.getExtendsList();
+            String bound = bounds.isEmpty() ? "java.lang.Object" : TypeParameterInfo.withoutTypeAnnotations(bounds.get(0));
+            type = bound + type.substring(marker.length());
+            break;
+          }
+        }
+        StringBuilder erased = new StringBuilder();
+        int depth = 0;
+        for (int j = 0; j < type.length(); j++) {
+          char ch = type.charAt(j);
+          if (ch == '<') depth++;
+          else if (ch == '>') depth--;
+          else if (depth == 0 && !Character.isWhitespace(ch)) erased.append(ch);
+        }
+        result.add(erased.toString().replace("...", "[]"));
+      }
+      return result;
+    }
+  }
+
+  private List<NavigatablePsiElement> filterOutShadowedRuleImplMethods(List<RuleMethod> candidates,
+                                                                       BnfRule rule, Set<String> ruleClasses) {
+    Map<List<String>, List<RuleMethod>> groups = new LinkedHashMap<>();
+    for (RuleMethod candidate : candidates) {
+      groups.computeIfAbsent(candidate.prototype(this), key -> new ArrayList<>()).add(candidate);
+    }
+    List<NavigatablePsiElement> result = new ArrayList<>();
+    var names = CommonRendererUtils.getQualifiedRuleClassName(rule);
+    for (List<RuleMethod> group : groups.values()) {
+      if (group.size() == 1) {
+        result.add(group.get(0).method);
         continue;
       }
-      String type1 = getMethodTypes(m1).get(1);
-      String type2 = types.get(1);
-      if (Objects.equals(type1, type2)) continue;
-      for (String s = selectedClass; s != null; s = getSuperClassName(s)) {
-        if (Objects.equals(type1, s)) {
-          result.remove(m2);
+      // The delegated call must have a most specific receiver, including interface bounds.
+      for (RuleMethod candidate : group) {
+        // During clean generation neither generated type can be resolved yet.
+        Set<String> hierarchy;
+        if (candidate.receiver.equals(names.second)) hierarchy = ruleClasses;
+        else if (candidate.receiver.equals(names.first)) {
+          hierarchy = ruleInterfaces(rule);
+          hierarchy.add(names.first);
         }
-        else if (Objects.equals(type2, s)) {
-          result.remove(m1);
+        else hierarchy = Set.of(candidate.receiver);
+        if (group.stream().allMatch(other -> candidate == other || matchesBound(hierarchy, other.receiver))) {
+          result.add(candidate.method);
+          break;
         }
-        else continue;
-        break;
       }
     }
     return result;

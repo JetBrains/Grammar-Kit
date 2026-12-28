@@ -153,7 +153,7 @@ final class PsiHelper extends AsmHelper {
 
   @Override
   public boolean isPublic(@Nullable NavigatablePsiElement element) {
-    return element instanceof PsiModifierListOwner && ((PsiModifierListOwner)element).hasModifierProperty("public");
+    return element instanceof PsiModifierListOwner owner ? owner.hasModifierProperty(PsiModifier.PUBLIC) : super.isPublic(element);
   }
 
   @Override
@@ -191,6 +191,13 @@ final class PsiHelper extends AsmHelper {
       result.add(method);
     }
     return result;
+  }
+
+  @Override
+  List<String> getDirectSuperTypes(String className) {
+    PsiClass psiClass = findClassSafe(className);
+    if (psiClass == null) return super.getDirectSuperTypes(className);
+    return ContainerUtil.mapNotNull(psiClass.getSupers(), PsiClass::getQualifiedName);
   }
 
   @Override

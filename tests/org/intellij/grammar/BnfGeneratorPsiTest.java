@@ -4,17 +4,21 @@
 
 package org.intellij.grammar;
 
+import com.intellij.lang.java.JavaLanguage;
 import com.intellij.openapi.util.io.FileUtil;
 import com.intellij.openapi.util.io.FileUtilRt;
 import com.intellij.psi.*;
 import com.intellij.psi.search.GlobalSearchScope;
+import com.intellij.psi.util.PsiTreeUtil;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.util.ProcessingContext;
 import org.intellij.grammar.generator.Generator;
 import org.intellij.grammar.generator.JavaParserGenerator;
 import org.intellij.grammar.generator.NameShortener;
 import org.intellij.grammar.generator.OutputOpener;
+import org.intellij.grammar.java.AsmHelper;
 import org.intellij.grammar.java.JavaHelper;
+import org.intellij.grammar.java.ReflectionHelper;
 import org.intellij.grammar.java.TypeParameterInfo;
 import org.intellij.grammar.psi.BnfFile;
 import org.jetbrains.annotations.NotNull;
@@ -23,8 +27,10 @@ import org.jetbrains.annotations.Nullable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
+import java.io.StringWriter;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -35,6 +41,291 @@ import java.util.List;
  * {@link org.intellij.grammar.java.PsiHelper} — enabling PSI-based type resolution.
  */
 public class BnfGeneratorPsiTest extends BasePlatformTestCase {
+
+  private void addJavaStubs() {
+    myFixture.addFileToProject("java/lang/Object.java", "package java.lang; public class Object {}");
+    myFixture.addFileToProject("java/lang/String.java", "package java.lang; public final class String {}");
+    myFixture.addFileToProject("java/lang/annotation/Annotation.java", "package java.lang.annotation; public interface Annotation {}");
+    myFixture.addFileToProject("java/lang/Override.java", "package java.lang; public @interface Override {}");
+  }
+
+  public void testKotlinGenericUtilReceiver() throws Exception {
+    addJavaStubs();
+    myFixture.addFileToProject("com/intellij/psi/PsiElement.java", "package com.intellij.psi; public interface PsiElement {}");
+    myFixture.addFileToProject("com/intellij/psi/PsiNamedElement.java",
+                               "package com.intellij.psi; public interface PsiNamedElement extends PsiElement {}");
+    myFixture.addFileToProject("org/jetbrains/annotations/NonNls.java",
+                               "package org.jetbrains.annotations; public @interface NonNls {}");
+    myFixture.addFileToProject("java/util/List.java", "package java.util; public interface List<E> {}");
+    myFixture.addFileToProject("kotlin/jvm/JvmStatic.java", "package kotlin.jvm; public @interface JvmStatic {}");
+    myFixture.addFileToProject("test/BroadBase.java",
+                               "package test; public abstract class BroadBase implements com.intellij.psi.PsiElement {}");
+    myFixture.addFileToProject("test/NamedBase.java",
+                               "package test; public class NamedBase implements com.intellij.psi.PsiNamedElement {}");
+    myFixture.addFileToProject("test/Util.kt", """
+      package test
+      import com.intellij.psi.PsiElement
+      import com.intellij.psi.PsiNamedElement
+      import java.lang.Override
+      import java.lang.String
+      import java.util.List
+      import kotlin.jvm.JvmStatic
+      import org.jetbrains.annotations.NonNls
+
+      object Util {
+        @JvmStatic @Override fun <TElement : PsiNamedElement>
+          setName(element: TElement, @NonNls name: String): TElement = element
+        @JvmStatic fun general(element: PsiElement): PsiElement = element
+        @JvmStatic fun clash(element: PsiElement, values: java.util.List<String>): PsiElement = element
+        @JvmStatic fun <T : PsiNamedElement> clash(element: T, values: java.util.List<PsiElement>): T = element
+        @JvmStatic fun preferred(element: PsiElement, value: String): PsiElement = element
+        @JvmStatic fun <T : PsiNamedElement> preferred(element: T, name: String): T = element
+        @JvmStatic fun <T : PsiNamedElement> reversed(element: T, name: String): T = element
+        @JvmStatic fun reversed(element: PsiElement, value: String): PsiElement = element
+        @JvmStatic fun <T : PsiNamedElement> repeated(element: T, other: T): T = other
+        @JvmStatic fun <T : PsiNamedElement> nested(element: T, values: List<T>): T = element
+      }
+      """);
+    JavaHelper helper = getProject().getService(JavaHelper.class);
+    var methods = helper.findClassMethods("test.Util", JavaHelper.MethodType.STATIC, "setName", -1);
+    assertSize(1, methods);
+    assertInstanceOf(methods.get(0), PsiMethod.class);
+    checkGenericUtilReceiver("test.Util", helper, "name", "test.");
+  }
+
+  public void testSpecificUtilReceiverBeforePsiGeneration() throws Exception {
+    addJavaStubs();
+    myFixture.addFileToProject("com/intellij/psi/PsiNamedElement.java",
+                               "package com.intellij.psi; public interface PsiNamedElement {}");
+    myFixture.addFileToProject("test/Util.java", """
+      package test;
+      import com.intellij.psi.PsiNamedElement;
+      public class Util {
+        public static test.psi.Named setName(test.psi.Named element, String name) { return element; }
+        public static <T extends PsiNamedElement> T setName(T element, String value) { return element; }
+        public static <T extends PsiNamedElement> T reversed(T element, String value) { return element; }
+        public static test.psi.Named reversed(test.psi.Named element, String name) { return element; }
+      }
+      """);
+    BnfFile file = (BnfFile)myFixture.configureByText("Test.bnf", """
+      {
+        parserClass="test.TestParser"
+        elementTypeHolderClass="test.TestTypes"
+        psiPackage="test.psi"
+        psiImplPackage="test.psi.impl"
+        psiImplUtilClass="test.Util"
+        generatePsi=true
+      }
+      root ::= named sibling
+      named ::= 'a' {implements="com.intellij.psi.PsiNamedElement" methods=[setName reversed]}
+      sibling ::= 'b' {implements="com.intellij.psi.PsiNamedElement"}
+      """);
+    JavaHelper helper = getProject().getService(JavaHelper.class);
+    assertNull(JavaPsiFacade.getInstance(getProject()).findClass("test.psi.Named", GlobalSearchScope.allScope(getProject())));
+    for (String method : List.of("setName", "reversed")) {
+      var fallback = helper.findRuleImplMethods("test.Util", method, file.getRule("sibling"));
+      assertSize(1, fallback);
+      assertSize(1, helper.getGenericParameters(fallback.get(0)));
+    }
+    var outputs = generateWithHelper(file, helper);
+    for (String className : List.of("test.psi.Named", "test.psi.impl.NamedImpl")) {
+      assertTrue(outputs.keySet().toString(), outputs.containsKey(className));
+      PsiJavaFile source = (PsiJavaFile)PsiFileFactory.getInstance(getProject()).createFileFromText(
+        "Named.java", JavaLanguage.INSTANCE, outputs.get(className).toString());
+      PsiClass generated = source.getClasses()[0];
+      for (String method : List.of("setName", "reversed")) {
+        PsiMethod[] wrappers = generated.findMethodsByName(method, false);
+        assertSize(1, wrappers);
+        assertEquals(source.getText(), "Named", wrappers[0].getReturnTypeElement().getText());
+        if (!generated.isInterface()) {
+          assertEquals("return Util." + method + "(this, name);", wrappers[0].getBody().getStatements()[0].getText());
+        }
+      }
+    }
+  }
+
+  public void testOrdinaryUtilReceiverCompatibility() {
+    myFixture.addFileToProject("java/lang/String.java", "package java.lang; public final class String {}");
+    myFixture.addFileToProject("java/lang/Integer.java", "package java.lang; public final class Integer {}");
+    myFixture.addFileToProject("test/Marker.java", "package test; public interface Marker<T> {}");
+    myFixture.addFileToProject("test/StringMarker.java", "package test; public interface StringMarker extends Marker<String> {}");
+    myFixture.addFileToProject("test/Util.java", """
+      package test;
+      public class Util {
+        static void local(Marker<String> element) {}
+        public static <T extends String> void distinct(StringMarker element, T value) {}
+        public static <U extends Integer> void distinct(StringMarker element, U value) {}
+        public static void incompatible(Marker<Integer> element) {}
+        public static Marker<String> narrow(Marker<String> element) { return element; }
+        public static <T extends StringMarker> T narrow(T element) { return element; }
+        private static <T extends StringMarker> T hidden(T element) { return element; }
+      }
+      """);
+    BnfFile file = (BnfFile)myFixture.configureByText("Test.bnf", """
+      {
+        psiPackage="test"
+        psiImplPackage="test"
+        psiImplUtilClass="test.Util"
+      }
+      root ::= named
+      named ::= 'a' {implements="test.StringMarker"}
+      """);
+    JavaHelper helper = getProject().getService(JavaHelper.class);
+    assertSize(1, helper.findRuleImplMethods("test.Util", "local", file.getRule("named")));
+    assertSize(2, helper.findRuleImplMethods("test.Util", "distinct", file.getRule("named")));
+    assertEmpty(helper.findRuleImplMethods("test.Util", "incompatible", file.getRule("named")));
+    assertEmpty(helper.findRuleImplMethods("test.Util", "hidden", file.getRule("named")));
+    var narrow = helper.findRuleImplMethods("test.Util", "narrow", file.getRule("named"));
+    assertSize(1, narrow);
+    assertSize(1, helper.getGenericParameters(narrow.get(0)));
+  }
+
+  public void testGenericUtilReceiverFromBytecode() throws Exception {
+    addJavaStubs();
+    String util = "org.intellij.grammar.test.UtilMethods";
+    checkGenericUtilReceiver(util, new AsmHelper(), "p1", util + ".");
+  }
+
+  public void testGenericUtilReceiverFromReflection() throws Exception {
+    addJavaStubs();
+    String util = "org.intellij.grammar.test.UtilMethods";
+    checkGenericUtilReceiver(util, new ReflectionHelper(), "p1", util + "$");
+  }
+
+  public void testUnsupportedGenericUtilReceiversFromCompiledClasses() {
+    String util = "org.intellij.grammar.test.UtilMethods";
+    BnfFile file = (BnfFile)myFixture.configureByText("Test.bnf", """
+      root ::= named collection
+      named ::= 'a' {implements="com.intellij.psi.PsiNamedElement"}
+      collection ::= 'b' {implements="java.util.List"}
+      """);
+    for (JavaHelper helper : List.of(new AsmHelper(), new ReflectionHelper())) {
+      for (String method : List.of("children", "related", "intersection", "parameterized", "unbounded")) {
+        assertSize(1, helper.findClassMethods(util, JavaHelper.MethodType.STATIC, method, -1, "*"));
+        String rule = method.equals("parameterized") ? "collection" : "named";
+        assertNotNull(file.getRule(rule));
+        assertEmpty(helper.findRuleImplMethods(util, method, file.getRule(rule)));
+      }
+    }
+  }
+
+  private void checkGenericUtilReceiver(String util, JavaHelper helper, String name, String basePrefix) throws Exception {
+    BnfFile file = (BnfFile)myFixture.configureByText("Test.bnf", """
+      {
+        parserClass="test.TestParser"
+        elementTypeHolderClass="test.TestTypes"
+        psiPackage="test.psi"
+        psiImplPackage="test.psi.impl"
+        psiImplUtilClass="%s"
+        extends="%sBroadBase"
+        generatePsi=true
+      }
+      root ::= named plain concrete child
+      parent ::= child {implements="com.intellij.psi.PsiNamedElement"}
+      child ::= 'd' {extends="parent" methods=[setName]}
+      named ::= 'a' {implements="com.intellij.psi.PsiNamedElement" methods=[setName]}
+      plain ::= 'b'
+      concrete ::= 'c' {mixin="%sNamedBase"}
+      """.formatted(util, basePrefix, basePrefix));
+    assertSize(1, helper.findRuleImplMethods(util, "general", file.getRule("plain")));
+    assertEmpty(helper.findRuleImplMethods(util, "setName", file.getRule("plain")));
+    assertSize(1, helper.findRuleImplMethods(util, "setName", file.getRule("named")));
+    for (String method : List.of("repeated", "nested")) {
+      assertSize(1, helper.findClassMethods(util, JavaHelper.MethodType.STATIC, method, -1, "*"));
+      assertEmpty(helper.findRuleImplMethods(util, method, file.getRule("named")));
+    }
+    assertSize(1, helper.findRuleImplMethods(util, "setName", file.getRule("concrete")));
+    for (String method : List.of("preferred", "reversed", "clash")) {
+      assertSize(2, helper.findClassMethods(util, JavaHelper.MethodType.STATIC, method, -1, "*"));
+      for (String rule : List.of("named", "concrete", "plain")) {
+        var selected = helper.findRuleImplMethods(util, method, file.getRule(rule));
+        assertSize(1, selected);
+        assertEquals(method + " on " + rule, rule.equals("plain") ? 0 : 1,
+                     helper.getGenericParameters(selected.get(0)).size());
+      }
+    }
+
+    var outputs = generateWithHelper(file, helper);
+    for (String type : List.of("test.psi.Child", "test.psi.impl.ChildImpl")) {
+      assertTrue(outputs.keySet().toString(), outputs.containsKey(type));
+      PsiJavaFile child = (PsiJavaFile)PsiFileFactory.getInstance(getProject()).createFileFromText(
+        "Child.java", JavaLanguage.INSTANCE, outputs.get(type).toString());
+      assertSize(1, child.getClasses()[0].findMethodsByName("setName", false));
+    }
+    String utilName = util.substring(util.lastIndexOf('.') + 1);
+    List<String> wrappers = new ArrayList<>();
+    for (String className : List.of("test.psi.Named", "test.psi.impl.NamedImpl")) {
+      assertTrue(outputs.keySet().toString(), outputs.containsKey(className));
+      PsiJavaFile source = (PsiJavaFile)PsiFileFactory.getInstance(getProject()).createFileFromText(
+        "Named.java", JavaLanguage.INSTANCE, outputs.get(className).toString());
+      assertNull(source.getText(), PsiTreeUtil.findChildOfType(source, PsiErrorElement.class));
+      PsiClass generated = source.getClasses()[0];
+      PsiMethod[] methods = generated.findMethodsByName("setName", false);
+      assertSize(1, methods);
+      PsiMethod method = methods[0];
+      wrappers.add(method.getText());
+      assertEquals(source.getText(), 0, method.getTypeParameters().length);
+      assertEquals("PsiNamedElement", method.getReturnTypeElement().getText());
+      PsiParameter[] parameters = method.getParameterList().getParameters();
+      assertSize(1, parameters);
+      assertEquals(name, parameters[0].getName());
+      assertEquals(source.getText(), "String", parameters[0].getTypeElement().getText());
+      // NonNls has CLASS retention and is invisible to reflection.
+      assertEquals(!(helper instanceof ReflectionHelper), parameters[0].getText().contains("@NonNls"));
+      if (generated.isInterface()) assertNull(method.getBody());
+      else {
+        assertEquals("return " + utilName + ".setName(this, " + name + ");", method.getBody().getStatements()[0].getText());
+      }
+    }
+    checkWrappers(utilName, """
+        package contract;
+        @interface NonNls {}
+        @interface NotNull {}
+        interface PsiNamedElement { PsiNamedElement setName(String name); }
+        class %s {
+          static <TElement extends PsiNamedElement> TElement setName(TElement element, @NonNls String name) {
+            return element;
+          }
+        }
+        interface Named extends PsiNamedElement { %s }
+        class NamedImpl implements Named { %s }
+        """.formatted(utilName, wrappers.get(0), wrappers.get(1)));
+  }
+
+  private static HashMap<String, StringWriter> generateWithHelper(BnfFile file, JavaHelper helper) throws Exception {
+    var outputs = new HashMap<String, StringWriter>();
+    OutputOpener opener = (className, target, grammar) -> outputs.computeIfAbsent(className, key -> new StringWriter());
+    JavaParserGenerator generator = new JavaParserGenerator(file, "", FileUtilRt.getTempDirectory(), "", opener);
+    Field field = Generator.class.getDeclaredField("myJavaHelper");
+    field.setAccessible(true);
+    field.set(generator, helper);
+    generator.generate();
+    return outputs;
+  }
+
+  // The bundled runtime has no javac. Resolve both overrides and the generic call with Java PSI.
+  private void checkWrappers(String utilName, String text) {
+    PsiJavaFile file = (PsiJavaFile)myFixture.addFileToProject("contract/Named.java", text);
+    assertNull(text, PsiTreeUtil.findChildOfType(file, PsiErrorElement.class));
+    var setters = new HashMap<String, PsiMethod>();
+    for (PsiClass type : file.getClasses()) {
+      if (type.isAnnotationType()) continue;
+      PsiMethod[] methods = type.findMethodsByName("setName", false);
+      assertSize(1, methods);
+      setters.put(type.getName(), methods[0]);
+    }
+    PsiMethod declaration = setters.get("Named");
+    PsiMethod implementation = setters.get("NamedImpl");
+    assertTrue(text, List.of(declaration.findSuperMethods()).contains(setters.get("PsiNamedElement")));
+    assertTrue(text, List.of(implementation.findSuperMethods()).contains(declaration));
+    PsiMethodCallExpression call = PsiTreeUtil.findChildOfType(implementation, PsiMethodCallExpression.class);
+    assertNotNull(text, call);
+    JavaResolveResult resolved = call.resolveMethodGenerics();
+    assertTrue(text, resolved.isValidResult());
+    assertEquals(text, setters.get(utilName), resolved.getElement());
+    assertNotNull(text, call.getType());
+    assertTrue(text, implementation.getReturnType().isAssignableFrom(call.getType()));
+  }
 
   /**
    * Regression test for <a href="https://github.com/JetBrains/Grammar-Kit/issues/436">#436</a>:

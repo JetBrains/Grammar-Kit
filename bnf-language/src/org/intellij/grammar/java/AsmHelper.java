@@ -166,6 +166,15 @@ public class AsmHelper extends JavaHelper {
   }
 
   @Override
+  List<String> getDirectSuperTypes(String className) {
+    ClassInfo info = findClassSafe(className);
+    if (info == null) return Collections.emptyList();
+    List<String> result = new ArrayList<>(info.interfaces);
+    if (info.superClass != null) result.add(info.superClass);
+    return result;
+  }
+
+  @Override
   public @Nullable String getSuperClassName(@Nullable String className) {
     ClassInfo aClass = findClassSafe(className);
     return aClass == null ? null : aClass.superClass;
